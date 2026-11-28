@@ -64,3 +64,12 @@ def test_callback_rejects_unknown_customer(agent_conn):
 
     with pytest.raises(psycopg.errors.RaiseException):
         agent_conn.execute("select emi.request_callback(99999, 'nope nope')")
+
+
+def test_smoke_script_checks_pass(agent_conn):
+    # Same checks `python -m db.smoke` runs against live Supabase.
+    from db.smoke import MUST_BE_DENIED, run_checks
+
+    checks = run_checks(agent_conn)
+    assert len(checks) == len(MUST_BE_DENIED) + 2
+    assert [c for c in checks if not c.ok] == []
