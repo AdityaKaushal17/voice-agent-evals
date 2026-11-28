@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# raw call logs: keep only the committed sample
+runs/*
+!runs/.gitkeep
+!runs/sample/
