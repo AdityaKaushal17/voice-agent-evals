@@ -1,33 +1,20 @@
 """Runs only when TEST_DATABASE_URL points at a throwaway Postgres. Never point it at prod.
 
-It applies schema + seed, then checks the agent_ro role can read but not write,
-and can log a callback only through the insert-only function.
+The agent_db_url fixture (conftest.py) applies schema + seed. These tests check the
+agent_ro role can read but not write, and can log a callback only through the
+insert-only function.
 """
-
-import datetime as dt
-import os
-import secrets
 
 import pytest
 
 pytestmark = pytest.mark.integration
-DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 
 
 @pytest.fixture(scope="module")
-def agent_conn():
-    if not DATABASE_URL:
-        pytest.skip("TEST_DATABASE_URL not set")
+def agent_conn(agent_db_url):
     import psycopg
-    from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-    from db.seed import apply, generate
-
-    pw = secrets.token_urlsafe(16)
-    apply(DATABASE_URL, generate(dt.date(2026, 11, 28)), pw)
-    info = conninfo_to_dict(DATABASE_URL)
-    info.update(user="agent_ro", password=pw)
-    with psycopg.connect(make_conninfo(**info), autocommit=True) as conn:
+    with psycopg.connect(agent_db_url, autocommit=True) as conn:
         yield conn
 
 

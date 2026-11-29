@@ -9,6 +9,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "psycopg[binary]>=3.2",
     "python-dotenv>=1.0",
+    "livekit-agents[groq]~=1.9",
 ]
 
 [dependency-groups]

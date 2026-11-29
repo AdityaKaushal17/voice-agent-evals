@@ -1,4 +1,9 @@
+# secrets: .env and every variant (e.g. the agent-only .env.agent used for LiveKit Cloud)
 .env
+.env.*
+!.env.example
+# written by `lk agent create`; names your LiveKit project
+livekit.toml
 .venv/
 __pycache__/
 *.pyc

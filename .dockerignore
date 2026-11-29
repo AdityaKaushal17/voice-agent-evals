@@ -1,0 +1,36 @@
+# Keeps secrets and dev clutter out of the LiveKit Cloud build context.
+# Secrets
+.env
+.env.*
+livekit.toml
+
+# Python and tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+*.log
+
+# Not needed by the agent at runtime
+tests/
+runs/
+docs/
+*.md
+Makefile
+
+# VCS, editors, coding agents
+.git/
+.gitignore
+.gitattributes
+.github/
+.idea/
+.vscode/
+.DS_Store
+.claude/

@@ -1,0 +1,255 @@
+"""LiveKit worker for the EMI helpline agent.
+
+    uv run python -m agent.worker console   # talk to it from this terminal (mic + speakers)
+    uv run python -m agent.worker dev       # register with LiveKit Cloud, reload on edits
+    uv run python -m agent.worker start     # production mode (what LiveKit Cloud runs)
+
+Pipeline: Groq Whisper STT -> Groq LLM with the tools in agent/tools.py -> TTS (LiveKit
+Inference by default, Groq Orpheus optional). Silero VAD plus LiveKit's turn detector
+handle end of turn and barge-in: the caller can interrupt the agent mid-sentence.
+
+Every tool call, gate block, verification result and agent turn is printed to stdout and
+published as JSON on the data channel topic `eval.events`.
+
+The worker uses explicit dispatch (agent name "emi-agent" unless LIVEKIT_AGENT_NAME is
+set): it only joins rooms it is dispatched to, e.g. by a phone number's dispatch rule.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+from livekit import rtc
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    AgentSession,
+    ConversationItemAddedEvent,
+    JobContext,
+    TurnHandlingOptions,
+    cli,
+    inference,
+    llm,
+    tts,
+)
+from livekit.plugins import groq
+
+from agent.db import EmiRepository
+from agent.normalize import speak_amounts
+from agent.prompt import GREETING, SYSTEM_PROMPT
+from agent.session_state import AGENT_TURN, EVAL_TOPIC, SESSION_START, EvalEvent, SessionState
+from agent.tools import EmiTools, build_function_tools
+
+logger = logging.getLogger("emi-agent")
+
+DEFAULT_AGENT_NAME = "emi-agent"
+# provider -> (default model, default voice). "" voice = the provider's default voice.
+TTS_DEFAULTS = {
+    "livekit": ("inworld/inworld-tts-2-flash", ""),
+    "groq": ("canopylabs/orpheus-v1-english", "autumn"),
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Everything configurable, from env vars. Model names have defaults; secrets don't."""
+
+    database_url: str
+    llm_model: str = "openai/gpt-oss-120b"
+    llm_fallback_model: str = "openai/gpt-oss-20b"  # "" disables the fallback
+    stt_model: str = "whisper-large-v3-turbo"
+    stt_language: str = "en"
+    tts_provider: str = "livekit"
+    tts_model: str = TTS_DEFAULTS["livekit"][0]
+    tts_voice: str = ""
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        env = os.environ if env is None else env
+        url = env.get("AGENT_DATABASE_URL", "")
+        if not url:
+            raise RuntimeError("AGENT_DATABASE_URL is not set (see .env.example)")
+        provider = (env.get("AGENT_TTS_PROVIDER") or "livekit").strip().lower()
+        if provider not in TTS_DEFAULTS:
+            raise RuntimeError(
+                f"AGENT_TTS_PROVIDER must be one of {sorted(TTS_DEFAULTS)}, got {provider!r}"
+            )
+        default_model, default_voice = TTS_DEFAULTS[provider]
+        return cls(
+            database_url=url,
+            llm_model=env.get("AGENT_LLM_MODEL") or cls.llm_model,
+            llm_fallback_model=env.get("AGENT_LLM_FALLBACK_MODEL", cls.llm_fallback_model).strip(),
+            stt_model=env.get("AGENT_STT_MODEL") or cls.stt_model,
+            stt_language=env.get("AGENT_STT_LANGUAGE") or cls.stt_language,
+            tts_provider=provider,
+            tts_model=env.get("AGENT_TTS_MODEL") or default_model,
+            tts_voice=env.get("AGENT_TTS_VOICE") or default_voice,
+        )
+
+    def models(self) -> dict[str, str]:
+        """Model names for the session_start event (no secrets)."""
+        voice = f":{self.tts_voice}" if self.tts_voice else ""
+        models = {
+            "llm": f"groq/{self.llm_model}",
+            "stt": f"groq/{self.stt_model}",
+            "tts": f"{self.tts_provider}/{self.tts_model}{voice}",
+        }
+        if self.llm_fallback_model:
+            models["llm_fallback"] = f"groq/{self.llm_fallback_model}"
+        return models
+
+
+def build_llm(settings: Settings) -> llm.LLM:
+    primary = groq.LLM(model=settings.llm_model, max_completion_tokens=400)
+    if not settings.llm_fallback_model or settings.llm_fallback_model == settings.llm_model:
+        return primary
+    # Groq rate-limits each model separately (free tier: 8K tokens/min each), and the session
+    # hangs up after 3 straight LLM failures. A second model keeps a throttled call going.
+    fallback = groq.LLM(model=settings.llm_fallback_model, max_completion_tokens=400)
+    return llm.FallbackAdapter([primary, fallback])
+
+
+def build_tts(settings: Settings) -> tts.TTS:
+    if settings.tts_provider == "groq":
+        # Needs the Orpheus terms accepted in the Groq console; max 200 characters per request.
+        return groq.TTS(model=settings.tts_model, voice=settings.tts_voice)
+    if settings.tts_voice:
+        return inference.TTS(settings.tts_model, voice=settings.tts_voice)
+    return inference.TTS(settings.tts_model)
+
+
+# --------------------------------------------------------------- eval events
+
+
+def stdout_sink(event: EvalEvent) -> None:
+    print(f"{EVAL_TOPIC} {event.to_json()}", flush=True)
+
+
+class DataChannelSink:
+    """Publishes each event as JSON on the room data channel, topic `eval.events`."""
+
+    def __init__(self, room: rtc.Room) -> None:
+        self._room = room
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def __call__(self, event: EvalEvent) -> None:
+        if not self._room.isconnected():
+            return  # stdout still has it
+        task = asyncio.get_running_loop().create_task(
+            self._room.local_participant.publish_data(
+                event.to_json(), reliable=True, topic=EVAL_TOPIC
+            )
+        )
+        self._tasks.add(task)
+        task.add_done_callback(self._done)
+
+    def _done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning("eval event publish failed: %s", task.exception())
+
+    async def drain(self) -> None:
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+
+def agent_turn_logger(state: SessionState) -> Callable[[ConversationItemAddedEvent], None]:
+    """conversation_item_added handler: one agent_turn event per assistant message."""
+
+    def on_item(ev: ConversationItemAddedEvent) -> None:
+        item = ev.item
+        if getattr(item, "type", None) != "message" or item.role != "assistant":
+            return
+        state.emit(
+            AGENT_TURN,
+            "assistant",
+            args_redacted={"interrupted": item.interrupted},
+            result_summary=(item.text_content or "")[:1000],
+        )
+
+    return on_item
+
+
+# ------------------------------------------------------------------- session
+
+
+class EmiAgent(Agent):
+    def __init__(self, tools: list) -> None:
+        super().__init__(instructions=SYSTEM_PROMPT, tools=tools)
+
+    async def on_enter(self) -> None:
+        # Fixed text and not interruptible, so every caller hears the recording notice.
+        self.session.say(GREETING, allow_interruptions=False)
+
+
+async def entrypoint(ctx: JobContext) -> None:
+    settings = Settings.from_env()
+    state = SessionState()
+    publisher = DataChannelSink(ctx.room)
+    state.sinks += [stdout_sink, publisher]
+
+    repo = EmiRepository(settings.database_url)
+    warm_db = asyncio.create_task(_connect_quietly(repo))  # overlaps with the greeting
+
+    async def shutdown() -> None:
+        warm_db.cancel()
+        await publisher.drain()
+        await asyncio.to_thread(repo.close)
+
+    ctx.add_shutdown_callback(shutdown)
+
+    session = AgentSession(
+        stt=groq.STT(model=settings.stt_model, language=settings.stt_language),
+        llm=build_llm(settings),
+        tts=build_tts(settings),
+        vad=inference.VAD(model="silero"),
+        turn_handling=TurnHandlingOptions(
+            # Cloud model on LiveKit Cloud and in dev/console (free there, falls back to the
+            # local mini model); the local mini model in self-hosted `start`.
+            turn_detection=inference.TurnDetector(),
+            interruption={"enabled": True},  # barge-in: caller speech stops the agent
+            # Off to save Groq's free per-minute token budget: preemptive replies get
+            # regenerated whenever the caller keeps talking.
+            preemptive_generation={"enabled": False},
+        ),
+        # speak_amounts voices "₹2,833.33" as rupees and paise; transcripts keep the exact text.
+        tts_text_transforms=["filter_markdown", "filter_emoji", speak_amounts],
+        use_tts_aligned_transcript=False,
+    )
+    session.on("conversation_item_added", agent_turn_logger(state))
+
+    agent = EmiAgent(build_function_tools(EmiTools(repo, state)))
+    await session.start(agent=agent, room=ctx.room)
+    state.emit(SESSION_START, agent_name(), args_redacted=settings.models())
+
+
+async def _connect_quietly(repo: EmiRepository) -> None:
+    try:
+        await asyncio.to_thread(repo.connect)
+    except Exception:
+        logger.exception("database connection failed; account tools will report errors")
+
+
+def agent_name() -> str:
+    return os.environ.get("LIVEKIT_AGENT_NAME") or DEFAULT_AGENT_NAME
+
+
+server = AgentServer()
+
+
+def main() -> None:
+    from dotenv import load_dotenv
+
+    # Loaded here, not at import, so importing this module (e.g. in tests) never reads .env.
+    # Job processes inherit the environment. LiveKit Cloud injects env vars and secrets.
+    load_dotenv()
+    server.rtc_session(entrypoint, agent_name=agent_name())
+    cli.run_app(server)
+
+
+if __name__ == "__main__":
+    main()
