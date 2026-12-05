@@ -2,7 +2,7 @@
 
 An EMI helpline answers questions about 40 synthetic loan customers. A second voice participant calls it, transcribes the audio it hears, and compares the conversation with the agent’s tool events and the customer’s Postgres records. The 25 scenarios cover routine requests, noisy or interrupted conversations, and account-policy boundaries.
 
-**Release status:** the worker, evaluator, reporting pipeline and browser pilot are implemented. The first cloud deployment, phone dispatch, measured scorecard and external tester calls still need live verification.
+**Release status:** the worker, evaluator, reporting pipeline and browser pilot are implemented. The agent is deployed to LiveKit Cloud (us-east, agent name `emi-agent`) as of 2026-12-05. That build is from commit `30889f6`, before the browser-pilot worker changes; redeploy to pick them up. Phone number: not attached. LiveKit's number costs $1/month + $0.01/min on this account, which breaks the $0 rule. Test via the [LiveKit Agents Playground](https://agents-playground.livekit.io) or the Day 5 browser call link. The measured scorecard and external tester calls still need live verification.
 
 [![CI](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml)
 
@@ -134,7 +134,9 @@ models.
 Steps from the current LiveKit docs ([quickstart](https://docs.livekit.io/deploy/agents/quickstart.md),
 [secrets](https://docs.livekit.io/deploy/agents/secrets.md), [builds](https://docs.livekit.io/deploy/agents/builds.md)):
 
-1. `brew install livekit-cli`, then `lk cloud auth` to link your project.
+1. `brew install livekit-cli`, then `lk cloud auth` to link your project. Run `lk cloud auth` in a
+   real terminal: it opens a browser login, and from a non-interactive shell (a script, or a coding
+   agent's shell) it exits with an error instead.
 2. **Commit first.** LiveKit builds this repo's `Dockerfile` from the files you upload, running
    `uv sync --locked`.
 3. Write an agent-only secrets file. **Don't use `.env`**: it also holds the Supabase admin URL,
@@ -149,21 +151,31 @@ Steps from the current LiveKit docs ([quickstart](https://docs.livekit.io/deploy
 
    LiveKit Cloud injects `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` itself.
 4. `lk agent create --secrets-file .env.agent` registers the agent, writes `livekit.toml`
-   (gitignored), then builds and deploys.
+   (gitignored), then builds and deploys. Run non-interactively, it also needs `--region`
+   (`us-east`, `eu-central` or `ap-south`), and the region can't be changed later. This agent was
+   created with:
+
+   ```bash
+   lk agent create --region us-east --secrets-file .env.agent
+   ```
 5. After that:
    - `lk agent deploy` ships a new version.
    - `lk agent status` and `lk agent logs` show health and logs; add `--log-type=build` for build logs.
    - `lk agent update-secrets --secrets-file .env.agent` changes secrets.
 
    Instant rollback is a paid feature; on the free plan, revert and redeploy.
-6. **Phone number:** in the dashboard under Telephony, take the free US number and add a dispatch
-   rule whose `room_config.agents` names `emi-agent`. Without the agent name, callers land in an
-   empty room.
+6. **Phone number (not attached here):** on this account LiveKit's number costs $1/month +
+   $0.01/min, which breaks the $0 rule, so test via the
+   [LiveKit Agents Playground](https://agents-playground.livekit.io) or the Day 5 browser call link
+   instead. To attach one anyway: in the dashboard under Telephony, get a US number and add a
+   dispatch rule whose `room_config.agents` names `emi-agent`. Without the agent name, callers land
+   in an empty room.
 
 Free Build plan, per [livekit.com/pricing](https://livekit.com/pricing) as checked on 2026-11-29:
 - 1,000 agent session minutes a month.
 - $2.50 of inference credit, which the default TTS draws on.
-- One US number with 50 inbound minutes.
+- One US number with 50 inbound minutes. (This account's dashboard charges for a number anyway;
+  see step 6.)
 - 5 concurrent sessions and 1 deployment.
 
 The limits are hard caps: requests fail rather than bill. For deployed agents, the turn detector
