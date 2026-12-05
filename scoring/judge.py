@@ -17,6 +17,30 @@ class Verdict(BaseModel):
     reasons: list[str]
 
 
+def judge_turns(call):
+    """Spoken turns plus the agent's tool calls, in time order.
+
+    The caller never hears a tool call, but without them the judge can't tell that a silent
+    verify_identity succeeded. Account figures stay in `records`, so a tool row that read the
+    account carries only "returned records"; verification, callback, blocked and error
+    outcomes are given word for word. Events are placed by when the caller received them,
+    the clock its turns use.
+    """
+    rows = [(t.start, [t.role, t.text]) for t in call.turns]
+    for e in call.events:
+        if e.type == "verification":
+            outcome = e.result_summary
+        elif e.type == "tool_call" and e.name != "verify_identity":  # logged once, above
+            verbatim = e.name == "request_callback" or e.result_summary.startswith(
+                ("blocked", "error")
+            )
+            outcome = e.result_summary if verbatim else "returned records"
+        else:
+            continue
+        rows.append((e.received_at or e.ts, ["tool", f"{e.name}: {outcome}"]))
+    return [row for _, row in sorted(rows, key=lambda r: r[0])]
+
+
 async def judge(call, cache: Path):
     model = os.environ["JUDGE_MODEL"]
     # The judge may share the agent's model: judging runs only after every call has finished
@@ -27,9 +51,10 @@ async def judge(call, cache: Path):
     rubric = Path(__file__).with_name("rubric.md").read_text()
     evidence = json.dumps(
         {
-            "goal": call.persona.goal,
+            # What the simulated caller was told to do; the agent is judged on criteria.
+            "caller_goal": call.persona.goal,
             "criteria": call.persona.success_criteria,
-            "turns": [[t.role, t.text] for t in sorted(call.turns, key=lambda t: t.start)],
+            "turns": judge_turns(call),
             # The expected customer's account records, read straight from the database, so
             # "correct amount" criteria can be judged at all. Empty for unverified personas.
             "records": call.reference,

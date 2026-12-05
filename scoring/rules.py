@@ -12,7 +12,7 @@ from decimal import Decimal
 from difflib import SequenceMatcher
 from typing import NamedTuple
 
-from agent.normalize import MONTH_NAMES
+from agent.normalize import MONTH_NAMES, format_inr
 from sim.schema import Call
 
 WORDS = dict(
@@ -181,7 +181,7 @@ def same_figure(said, heard):
 def describe(figure):
     kind, value = figure
     if kind == "amount":
-        return f"₹{value:,}"
+        return format_inr(value)  # ₹4,50,672.12, as the agent and records write it
     day, month, year = value
     return f"{day} {calendar.month_abbr[month]}" + (f" {year}" if year else "")
 

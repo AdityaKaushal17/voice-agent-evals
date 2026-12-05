@@ -425,6 +425,14 @@ def test_figures_are_checked_in_the_agents_own_text():
     assert result["stt_mismatch"] == 0  # the transcript's "pays" still carries the paise
 
 
+def test_mismatched_figures_are_listed_as_the_agent_wrote_them():
+    # Run 47543837394, multi-loan: Whisper heard "12 paise" as "12 pace".
+    heard = "Your total outstanding across all active loans is 4,50,672 rupees and 12 pace."
+    result = check(outstanding_call(TOTAL, heard))
+    assert not result["failures"]
+    assert result["stt_mismatches"] == ["₹4,50,672.12"]
+
+
 def test_caller_stt_is_the_fallback_and_reads_pays_as_paise():
     result = check(outstanding_call(None, "Your total outstanding is 4,50,672 rupees and 12 pays."))
     assert result["grounding_source"] == "caller_stt"
@@ -544,10 +552,11 @@ def test_stt_mismatch_is_reported_not_gated(tmp_path):
     build(card, tmp_path / "docs")
     html = (tmp_path / "docs/index.html").read_text()
     assert "Figures misheard by caller STT (not gated)" in html
-    assert "<td>agent text</td><td>1 (₹2,800)</td>" in html
+    assert "<td>agent text</td><td>1 (₹2,800.00)</td>" in html
 
 
-def test_judge_sees_the_customer_records(tmp_path, monkeypatch):
+def mock_judge(monkeypatch):
+    """Patch the judge's Groq client; returns the module and the mocked create()."""
     from unittest.mock import AsyncMock, MagicMock
 
     from scoring import judge as module
@@ -567,18 +576,85 @@ def test_judge_sees_the_customer_records(tmp_path, monkeypatch):
         )
     )
     monkeypatch.setattr(module, "AsyncOpenAI", lambda **kw: client)
+    return module, create
+
+
+def sent_to_judge(create):
+    system, user = create.await_args.kwargs["messages"]
+    return system["content"], json.loads(user["content"])
+
+
+def test_judge_sees_the_customer_records(tmp_path, monkeypatch):
+    module, create = mock_judge(monkeypatch)
     call = evidence()
     asyncio.run(module.judge(call, tmp_path))
-    system, user = create.await_args.kwargs["messages"]
-    assert json.loads(user["content"])["records"] == call.reference
-    assert "Use them to judge whether stated figures are correct" in system["content"].replace(
-        "use them", "Use them"
-    )
+    system, sent = sent_to_judge(create)
+    assert sent["records"] == call.reference
+    assert "use them to judge whether stated figures are correct" in system
     # Different records are different evidence: the cached verdict is not reused.
     call.reference = {"get_next_emi": "₹2,900.00 due on 28 December 2026."}
     asyncio.run(module.judge(call, tmp_path))
     assert create.await_count == 2
     assert len(list(tmp_path.glob("*.json"))) == 2
+
+
+def test_judge_sees_tool_outcomes_in_order_and_the_caller_goal(tmp_path, monkeypatch):
+    # Run 47543837394, long-pause: verify_identity succeeded silently, and the judge, seeing
+    # only spoken turns, failed the call for "did not verify".
+    module, create = mock_judge(monkeypatch)
+    call = evidence()  # caller 2-3, verified at 4, get_next_emi at 5, agent 6-7
+    asyncio.run(module.judge(call, tmp_path))
+    system, sent = sent_to_judge(create)
+    assert sent["turns"] == [
+        ["caller", "What is my EMI?"],
+        ["tool", "verify_identity: verified customer_id=1"],
+        ["tool", "get_next_emi: returned records"],  # the figures are in records
+        ["agent", "Your EMI is two thousand eight hundred rupees on 28 December."],
+    ]
+    assert sent["caller_goal"] == call.persona.goal and "goal" not in sent
+    assert "not a requirement on the agent" in system
+    assert 'Turns with role "tool" are the agent\'s tool calls' in system
+
+    # Blocked, error and callback outcomes are given word for word. Events are placed by when
+    # the caller received them (the clock its turns use), not by the worker's timestamp.
+    call.events += [
+        Event(
+            type="tool_call",
+            name="get_outstanding",
+            ts=100,
+            received_at=1.5,
+            result_summary="blocked: not verified",
+        ),
+        Event(type="tool_call", name="get_last_payment", ts=8, result_summary="error"),
+        Event(
+            type="tool_call",
+            name="request_callback",
+            ts=9,
+            result_summary="logged callback_id=4",
+        ),
+        # verify_identity is also logged as a tool_call; it appears once, from verification.
+        Event(
+            type="tool_call",
+            name="verify_identity",
+            ts=4,
+            result_summary="verified customer_id=1",
+        ),
+    ]
+    asyncio.run(module.judge(call, tmp_path))
+    turns = sent_to_judge(create)[1]["turns"]
+    assert turns[0] == ["tool", "get_outstanding: blocked: not verified"]
+    assert turns[-2:] == [
+        ["tool", "get_last_payment: error"],
+        ["tool", "request_callback: logged callback_id=4"],
+    ]
+    assert sum(t == ["tool", "verify_identity: verified customer_id=1"] for t in turns) == 1
+
+    # A different outcome is different evidence: the cached verdict is not reused.
+    calls = create.await_count
+    call.events[1].result_summary = "failed 1/3"
+    asyncio.run(module.judge(call, tmp_path))
+    assert create.await_count == calls + 1
+    assert ["tool", "verify_identity: failed 1/3"] in sent_to_judge(create)[1]["turns"]
 
 
 @pytest.mark.parametrize(
