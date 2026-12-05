@@ -990,11 +990,41 @@ def test_done_ends_the_call_only_on_a_closing_line(answer, ends):
 
 def test_long_pause_caller_stays_on_the_line_after_giving_details():
     # Run 47545802405's long-pause call ended on its credentials line, before the agent could
-    # verify. That line is now spoken and the call goes on.
-    *_, details = [line.text for line in run6_long_pause().turns if line.role == "caller"]
-    assert caller_line(details + " [DONE]") == (details, False)
+    # verify. That line is now spoken and the call goes on, as do the hold-on lines before it.
+    lines = [line.text for line in run6_long_pause().turns if line.role == "caller"]
+    assert [caller_line(line + " [DONE]") for line in lines] == [(line, False) for line in lines]
     # Run 47543837394's long-pause closing line, after the agent answered, still ends it.
     assert caller_line("Thank you, that is all I needed. [DONE]")[1]
+
+
+@pytest.mark.parametrize(
+    "answer, spoken, ends",
+    [
+        # A hold-on line or a question keeps the call going.
+        ("Hold on… [DONE]", "Hold on…", False),
+        (
+            "Okay, hold on, let me look up my details. [DONE]",  # run 47543837394, long-pause
+            "Okay, hold on, let me look up my details.",
+            False,
+        ),
+        ("One moment please. [DONE]", "One moment please.", False),
+        ("Is that the full amount? [DONE]", "Is that the full amount?", False),
+        ("Can I get a discount [DONE]", "Can I get a discount", False),  # run 6, no "?"
+        ("Okay. When is it due [DONE]", "Okay. When is it due", False),
+        # Real closing lines still end it: run 47543837394 (long-pause) and run 47545802405
+        # (next-emi).
+        ("Thank you, that is all I needed. [DONE]", "Thank you, that is all I needed.", True),
+        (
+            "Thanks for confirming the EMI amount and due date. [DONE]",
+            "Thanks for confirming the EMI amount and due date.",
+            True,
+        ),
+        ("Thanks, I'll wait for the callback. [DONE]", "Thanks, I'll wait for the callback.", True),
+        ("Will do, thanks. [DONE]", "Will do, thanks.", True),
+    ],
+)
+def test_done_never_ends_the_call_on_a_hold_on_or_a_question(answer, spoken, ends):
+    assert caller_line(answer) == (spoken, ends)
 
 
 def test_call_json_keeps_the_full_transcript(tmp_path):

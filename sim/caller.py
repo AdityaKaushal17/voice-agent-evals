@@ -28,6 +28,31 @@ DONE = re.compile(r"\[\s*done\s*\]", re.IGNORECASE)
 SPEAKABLE = re.compile(r"[^\W_]")  # a letter or digit in any script
 
 
+# The caller asks the agent to wait, or is about to give its details: the call isn't over.
+# Kept to explicit phrases, so a closing line like "I'll wait for the callback" still ends it.
+HOLD_ON = re.compile(
+    r"\b(?:hold on|hang on|hold the line|bear with me|be right back"
+    r"|(?:just |give me )?(?:a|one) (?:moment|sec|second|minute)"
+    r"|(?:please )?wait (?:a|one) (?:moment|sec|second|minute)|please wait"
+    r"|let me (?:check|look|find|get|see|think)"
+    r"|ready to (?:give|provide|share|tell)"
+    r"|ruko|ek (?:minute|second|sec))\b",
+    re.IGNORECASE,
+)
+
+
+# A sentence asked as a question even without a "?" (run 47545802405: "Can I get a discount").
+QUESTION = re.compile(
+    r"(?:^|[.!;]\s*)(?:(?:can|could|would|will|shall|should|is|are|am|do|does|did|may)\s+"
+    r"(?:i|you|we|it|my|this|that|there)\b|(?:what|when|where|why|how|which|who)\b)",
+    re.IGNORECASE,
+)
+
+
+def asks_something(text: str) -> bool:
+    return "?" in text or bool(QUESTION.search(text))
+
+
 def gives_details(text: str) -> bool:
     """The line gives a phone last four or a date of birth (a date at least ten years back)."""
     today = dt.date.today()
@@ -40,16 +65,17 @@ def caller_line(answer: str) -> tuple[str, bool]:
     """Split a caller-model reply into the words to speak and whether the call is over.
 
     The model ends its closing line with [DONE] ("Thanks, bye. [DONE]"); the marker is never
-    spoken. It ends the call only on a closing line: a line that gives identity details or
-    asks something still needs the agent's answer, so it is spoken and the call goes on (run
-    47545802405: "The last four are 4394 and my date of birth is 20 December 1978" hung up
-    before the agent could verify). A reply with no letters or digits ("...", "[DONE].") has
-    nothing to speak: TTS returns no audio for it.
+    spoken. It ends the call only on a closing line: a line that gives identity details, asks
+    something, or asks the agent to hold on ("Hold on… [DONE]") still needs the agent, so it
+    is spoken and the call goes on (run 47545802405: "The last four are 4394 and my date of
+    birth is 20 December 1978" hung up before the agent could verify). A reply with no letters
+    or digits ("...", "[DONE].") has nothing to speak: TTS returns no audio for it.
     """
     marked = bool(DONE.search(answer))
     text = DONE.sub("", answer).strip()
     text = text if SPEAKABLE.search(text) else ""
-    return text, marked and not ("?" in text or gives_details(text))
+    pending = asks_something(text) or HOLD_ON.search(text) or gives_details(text)
+    return text, marked and not pending
 
 
 async def retry_rate_limit(factory, *, sleep=asyncio.sleep):
@@ -97,7 +123,8 @@ async def play_call(call: Call):
         "Write only the words you say: no stage directions, ellipses or pause markers; "
         "any pause is added for you. "
         "Only once the agent has answered your request, end your closing sentence with "
-        "[DONE]; never add it to a line that gives your details or asks something."
+        "[DONE]; never add it to a line that gives your details, asks something or asks the "
+        "agent to wait."
     )
     messages = [{"role": "system", "content": prompt}]
     access = room_access("sim")
