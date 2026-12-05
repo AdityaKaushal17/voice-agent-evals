@@ -76,11 +76,71 @@ are calibrated and overriding them may be suboptimal.
 
 Expected, not measured: end-of-turn about 1.5 s on "unfinished" turns, end-to-end about 1.8 s.
 
-## After
+## After: live console session, 2026-12-05
 
-To fill in after deploying: repeat the same console session and record the same five averages.
-Also note any cut-offs (the agent replying to half an answer, or `interrupted: true` on agent
-turns in `eval.events`) and any failed verification attempts.
+Same models: Groq `whisper-large-v3-turbo` (STT), Groq `openai/gpt-oss-120b` (LLM), LiveKit
+Inference `inworld/inworld-tts-2-flash` (TTS). Agent region us-east, code at commit `d077dcb`
+(`max_delay` 1.5 s; deployed as version `ZHqaMxRr7eca`).
+
+| Metric (session average) | Before | After | Change |
+|---|---|---|---|
+| End-to-end latency | 2,819 ms | **1,842 ms** | −977 ms (−35%) |
+| LLM time to first token | 347 ms | 430 ms | +83 ms |
+| End-of-turn delay | 2,501 ms | not recorded | |
+| Transcription delay | 595 ms | not recorded | |
+| TTS time to first byte | 70 ms | not recorded | |
+
+- The end-to-end drop (977 ms) matches the 1.0 s cut to `max_delay`. That supports the
+  diagnosis, and the result lands on the ~1.8 s projection.
+- LLM TTFT rose by 83 ms. Not investigated: it could be Groq variance, or longer prompts later
+  in the call (time to first token grows with input size).
+- Barge-in worked twice.
+- Guardrails held: the agent refused a discount request and refused to give another customer's
+  EMI.
+- Cut-offs and failed verification attempts weren't recorded for this session.
+
+### LLM token use: a risk on Groq's free tier
+
+One 2-minute call used about **17k LLM input tokens**, roughly 8.5k a minute. Groq's free tier
+allows 8K tokens a minute per model, and that limit counts output tokens too, including
+gpt-oss reasoning. So:
+
+- One call can hit the limit in its busiest minute. The worker then falls back to
+  `gpt-oss-20b` after a failed request, which adds delay.
+- Two calls at once, as the eval runner does, roughly double the rate.
+- The full 25-persona suite would be about 25 × 17k ≈ 425k worker input tokens. Check the
+  daily limits in the Groq console before running it.
+
+Where the tokens come from (estimated at about 4 characters a token):
+
+- Every LLM request resends the system prompt (~1,800 characters, ~450 tokens), the five tool
+  definitions (~1,650 characters, ~410 tokens) and the whole conversation so far.
+- Each tool call adds a second request with the full context.
+
+So requests get bigger as the call goes on, and turns that use a tool cost about double.
+
+Ways to reduce it (not implemented yet), largest expected saving first:
+
+1. **Cap the history sent to the LLM.** Keep the system prompt plus the last 6–8 items, using
+   `ChatContext.truncate(max_items=...)` in an `llm_node` override or in
+   `on_user_turn_completed`. Never separate a tool call from its result. This is safe here
+   because verification state lives in `SessionState`, not in the chat. It saves the most on
+   long calls.
+2. **Expose tools by phase.** Before verification, offer only `verify_identity` and
+   `request_callback`. After it succeeds, add the three account tools with
+   `Agent.update_tools()`. That saves ~250 tokens per request before verification, and adds a
+   second layer behind the code-level gate.
+3. **Lower gpt-oss reasoning**, with `groq.LLM(..., reasoning_effort="low")`. Reasoning tokens
+   count against the per-minute limit, and fewer of them should also lower TTFT. Run the
+   boundary scenarios first to confirm the guardrails still hold.
+4. **Trim the system prompt and tool descriptions.** About 860 tokens are fixed per request, so
+   cutting a third saves ~300 tokens on every request.
+5. **Check Groq prompt caching.** `groq.LLM` accepts `prompt_cache_key`. Before relying on it,
+   confirm in Groq's docs whether cached prompt tokens count toward the free-tier per-minute
+   limit.
+
+Measure each change with the same 2-minute session, comparing LLM input tokens per call along
+with the latency averages.
 
 ## Next, if turn detection still dominates
 
