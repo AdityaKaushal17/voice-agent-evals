@@ -24,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       available: ${{ steps.check.outputs.available }}
+      caller: ${{ steps.check.outputs.caller }}
+      judge: ${{ steps.check.outputs.judge }}
     env:
       LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
       LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
@@ -33,17 +35,11 @@ jobs:
       SIM_LLM_MODEL: ${{ vars.SIM_LLM_MODEL }}
       JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - id: check
-        shell: bash
-        run: |
-          for key in LIVEKIT_URL LIVEKIT_API_KEY LIVEKIT_API_SECRET GROQ_API_KEY AGENT_DATABASE_URL SIM_LLM_MODEL JUDGE_MODEL; do
-            if [[ -z "${!key}" ]]; then
-              echo "Live eval skipped. Configure $key."
-              echo "available=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo "available=true" >> "$GITHUB_OUTPUT"
+        run: python -m sim.preflight
   evaluate:
     needs: config
     if: needs.config.outputs.available == 'true'
@@ -55,8 +51,8 @@ jobs:
       LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
       AGENT_DATABASE_URL: ${{ secrets.AGENT_DATABASE_URL }}
-      SIM_LLM_MODEL: ${{ vars.SIM_LLM_MODEL }}
-      JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
+      SIM_LLM_MODEL: ${{ needs.config.outputs.caller }}
+      JUDGE_MODEL: ${{ needs.config.outputs.judge }}
       EVAL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.suite || (github.event_name == 'pull_request' && 'smoke' || 'all') }}
       PUBLIC_API_BASE: ${{ vars.PUBLIC_API_BASE }}
     steps:
