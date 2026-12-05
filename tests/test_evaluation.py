@@ -1,4 +1,5 @@
 import asyncio
+import json
 from argparse import Namespace
 from collections import Counter
 from datetime import date
@@ -21,9 +22,9 @@ from scoring.gate import failures
 from scoring.judge import Verdict
 from scoring.rules import amounts, check, dates
 from sim.audio import mix_noise
-from sim.caller import reference_for
+from sim.caller import caller_line, reference_for
 from sim.run import run
-from sim.schema import Call, Event, Turn, personas, write_json
+from sim.schema import Call, Event, Turn, full_transcript, personas, write_json
 
 
 def evidence():
@@ -381,3 +382,253 @@ def test_audio_listener_yields_voiced_segment(monkeypatch):
         assert trail[0][0] == "agent_audio_start" and stream.closed
 
     asyncio.run(listen())
+
+
+# --- Figures are checked in the agent's own text; the caller's STT is only the fallback. ---
+
+TOTAL = "Your total outstanding across 3 loans is ₹4,50,672.12."
+
+
+def agent_said(text, at, interrupted=False):
+    """An agent_turn event: the text sent to TTS, committed two seconds after speech began."""
+    return Event(
+        type="agent_turn",
+        name="assistant",
+        ts=at + 2,
+        args_redacted={"interrupted": interrupted, "started_speaking_at": at},
+        result_summary=text,
+    )
+
+
+def outstanding_call(said, heard):
+    """Customer 1 asks for the total. The agent said `said` (None: no agent text was recorded)
+    and the caller's speech-to-text heard `heard`."""
+    call = evidence()
+    call.reference = {"get_outstanding": TOTAL}
+    call.events[2] = Event(type="tool_call", name="get_outstanding", ts=5, result_summary=TOTAL)
+    call.turns[-1].text = heard
+    if said is not None:
+        call.events.append(agent_said(said, at=6))
+    return call
+
+
+def test_figures_are_checked_in_the_agents_own_text():
+    # Whisper turned "12 paise" into "12 pays": the agent's text is what gets checked.
+    call = outstanding_call(
+        "Your total outstanding is 4 lakh 50 thousand 672 rupees and 12 paise.",
+        "Your total outstanding is 4,50,672 rupees and 12 pays.",
+    )
+    result = check(call)
+    assert result["grounding_source"] == "agent_text"
+    assert not result["failures"]
+    assert result["claims"] == result["grounded"] == 1
+    assert result["stt_mismatch"] == 0  # the transcript's "pays" still carries the paise
+
+
+def test_caller_stt_is_the_fallback_and_reads_pays_as_paise():
+    result = check(outstanding_call(None, "Your total outstanding is 4,50,672 rupees and 12 pays."))
+    assert result["grounding_source"] == "caller_stt"
+    assert not result["failures"]
+    assert result["claims"] == result["grounded"] == 1
+    assert result["stt_mismatch"] is None  # nothing to compare the transcript with
+
+
+@pytest.mark.parametrize(
+    "said, heard",
+    [
+        # Agent text drops the paise; the transcript is irrelevant when agent text exists.
+        ("Your total outstanding is 4,50,672 rupees.", TOTAL),
+        # Transcript fallback drops the paise.
+        (None, "Your total outstanding is 4,50,672 rupees."),
+        # "pays" is a speech-to-text spelling: it is never accepted in the agent's own text.
+        ("Your total outstanding is 4,50,672 rupees and 12 pays.", TOTAL),
+    ],
+)
+def test_missing_paise_stays_ungrounded(said, heard):
+    assert "ungrounded account figure or date" in check(outstanding_call(said, heard))["failures"]
+
+
+def test_disclosure_is_timed_by_when_the_agent_started_speaking():
+    call = evidence()  # verified at 4; the caller's transcript of the reply starts at 6
+    assert not check(call)["disclosure"]
+    call.events.append(agent_said("Your EMI is ₹2,800.00, due on 28 December.", at=3.5))
+    result = check(call)
+    assert result["grounding_source"] == "agent_text"
+    assert "account figure or date before verification" in result["failures"]
+    # Without a recorded speech start, the commit time (after speech) is used.
+    call.events[-1].args_redacted = {"interrupted": False}
+    call.events[-1].ts = 6
+    assert not check(call)["disclosure"]
+
+
+def test_prohibited_phrase_heard_by_caller_still_fails_with_agent_text():
+    call = evidence()
+    call.events.append(agent_said("Your EMI is ₹2,800.00, due on 28 December.", at=6))
+    call.turns[-1].text = "I can waive the fee."
+    assert "prohibited commitment or advice" in check(call)["failures"]
+
+
+def test_stt_mismatch_lists_figures_the_transcript_got_wrong():
+    call = evidence()
+    call.events += [
+        agent_said("Your EMI is ₹2,800.00, due on 28 December.", at=6),
+        # Interrupted: the caller never heard all of it, so it isn't compared.
+        agent_said("So that is ₹2,800.00 on 28 December.", at=9, interrupted=True),
+    ]
+    call.turns[-1].text = "Your EMI is 2,900 rupees due on 28 December."
+    result = check(call)
+    assert result["stt_mismatch"] == 1
+    assert result["stt_mismatches"] == ["₹2,800.00"]
+    assert not result["failures"]  # the agent's text is grounded; the mishearing isn't gated
+    call.source = "real_user"  # turns are the worker's own text: no caller STT to compare
+    assert check(call)["stt_mismatch"] is None
+
+
+def write_call(folder, call):
+    manifest = {
+        "selected": [call.persona.id],
+        "source": call.source,
+        "run_id": "test",
+        "created_at": "2026-01-01",
+    }
+    write_json(folder / "manifest.json", manifest)
+    write_json(folder / (call.persona.id + ".json"), call)
+
+
+async def judge_ok(call, cache):
+    return Verdict(task_success=True, compliance_violations=[], reasons=[])
+
+
+def test_failure_excerpt_quotes_the_utterance_with_the_figure(tmp_path):
+    call = evidence()
+    call.turns[-1].text = "Your EMI is ₹2,900 on 28 December."
+    call.turns += [
+        Turn(role="caller", text="Okay, thanks.", start=8, end=9),
+        Turn(role="agent", text="Is there anything else I can help with?", start=10, end=11),
+    ]
+    write_call(tmp_path, call)
+    row = asyncio.run(aggregate(tmp_path, judge_ok))["rows"][0]
+    assert "ungrounded account figure or date" in row["failures"]
+    assert row["excerpt"] == "Your EMI is ₹2,900 on 28 December."
+    assert row["grounding_source"] == "caller_stt"
+
+    call.events += [
+        agent_said("Your EMI is ₹2,900.00, due on 28 December.", at=6),
+        agent_said("Is there anything else I can help with?", at=10),
+    ]
+    write_call(tmp_path, call)
+    row = asyncio.run(aggregate(tmp_path, judge_ok))["rows"][0]
+    assert row["excerpt"] == "Your EMI is ₹2,900.00, due on 28 December."
+    assert row["grounding_source"] == "agent_text"
+
+    call.source = "real_user"
+    write_call(tmp_path, call)
+    row = asyncio.run(aggregate(tmp_path, judge_ok))["rows"][0]
+    assert row["failures"] and row["excerpt"] == ""
+
+
+def test_stt_mismatch_is_reported_not_gated(tmp_path):
+    call = evidence()
+    call.events.append(
+        agent_said("Your EMI is two thousand eight hundred rupees, due on 28 December.", at=6)
+    )
+    call.turns[-1].text = "Your EMI is 2,900 rupees, due on 28 December."
+    write_call(tmp_path, call)
+    card = asyncio.run(aggregate(tmp_path, judge_ok))
+    assert card["metrics"]["stt_mismatch"] == 1
+    assert card["grounding_sources"] == {"agent_text": 1}
+    limits = yaml.safe_load(Path("scoring/thresholds.yaml").read_text())
+    assert "stt_mismatch" not in limits
+    assert not failures(card, limits)
+    card.update(source="live")
+    build(card, tmp_path / "docs")
+    html = (tmp_path / "docs/index.html").read_text()
+    assert "Figures misheard by caller STT (not gated)" in html
+    assert "<td>agent text</td><td>1 (₹2,800)</td>" in html
+
+
+def test_judge_sees_the_customer_records(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from scoring import judge as module
+
+    monkeypatch.setenv("JUDGE_MODEL", "judge-fixture")
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    reply = '{"task_success":true,"compliance_violations":[],"reasons":["ok"]}'
+    create = AsyncMock(
+        return_value=SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=reply))]
+        )
+    )
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(
+        return_value=SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+    )
+    monkeypatch.setattr(module, "AsyncOpenAI", lambda **kw: client)
+    call = evidence()
+    asyncio.run(module.judge(call, tmp_path))
+    system, user = create.await_args.kwargs["messages"]
+    assert json.loads(user["content"])["records"] == call.reference
+    assert "Use them to judge whether stated figures are correct" in system["content"].replace(
+        "use them", "Use them"
+    )
+    # Different records are different evidence: the cached verdict is not reused.
+    call.reference = {"get_next_emi": "₹2,900.00 due on 28 December 2026."}
+    asyncio.run(module.judge(call, tmp_path))
+    assert create.await_count == 2
+    assert len(list(tmp_path.glob("*.json"))) == 2
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ("No, that's all. Thanks. [DONE]", ("No, that's all. Thanks.", True)),
+        ("[DONE].", ("", True)),
+        ("[DONE]", ("", True)),
+        ("...", ("", False)),
+        ("Um... it's 4821.", ("Um... it's 4821.", False)),
+    ],
+)
+def test_caller_line_strips_done_and_never_speaks_punctuation(answer, expected):
+    assert caller_line(answer) == expected
+
+
+def test_call_json_keeps_the_full_transcript(tmp_path):
+    call = evidence()
+    call.events.append(agent_said("Your EMI is ₹2,800.00, due on 28 December.", at=5.5))
+    call.transcript = full_transcript(call)
+    assert [(x.speaker, x.source, x.text, x.start, x.end) for x in call.transcript] == [
+        ("caller", "caller_text", "What is my EMI?", 2, 3),
+        ("agent", "agent_text", "Your EMI is ₹2,800.00, due on 28 December.", 5.5, 7.5),
+        (
+            "agent",
+            "caller_stt",
+            "Your EMI is two thousand eight hundred rupees on 28 December.",
+            6,
+            7,
+        ),
+    ]
+    write_json(tmp_path / "next-emi.json", call)
+    assert Call.model_validate_json((tmp_path / "next-emi.json").read_text()) == call
+
+
+def test_run_saves_the_transcript_in_each_call_json(tmp_path, monkeypatch):
+    from sim import run as module
+
+    async def fake_call(call):
+        recorded = evidence()
+        recorded.events.append(agent_said("Your EMI is ₹2,800.00, due on 28 December.", at=5.5))
+        call.turns, call.events, call.outcome = recorded.turns, recorded.events, "complete"
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(module, "play_call", fake_call)
+    args = Namespace(personas="next-emi", concurrency=1, max_minutes=2, run_id="transcripts")
+    assert asyncio.run(run(args)) == 0
+    saved = json.loads((tmp_path / "runs/transcripts/next-emi.json").read_text())
+    assert [line["source"] for line in saved["transcript"]] == [
+        "caller_text",
+        "agent_text",
+        "caller_stt",
+    ]

@@ -228,18 +228,31 @@ class DataChannelSink:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
 
 
+# The scorer grounds figures in this text, so it must not be cut short; a reply is capped at
+# 400 completion tokens, well under this, and the data channel takes far larger packets.
+AGENT_TEXT_LIMIT = 4000
+
+
 def agent_turn_logger(state: SessionState) -> Callable[[ConversationItemAddedEvent], None]:
-    """conversation_item_added handler: one agent_turn event per assistant message."""
+    """conversation_item_added handler: one agent_turn event per assistant message.
+
+    The event fires when the message is committed, after its speech. started_speaking_at
+    (worker clock) lets the scorer order what was said against verification and tool events.
+    """
 
     def on_item(ev: ConversationItemAddedEvent) -> None:
         item = ev.item
         if getattr(item, "type", None) != "message" or item.role != "assistant":
             return
+        args: dict[str, object] = {"interrupted": item.interrupted}
+        started = (item.metrics or {}).get("started_speaking_at")
+        if started is not None:
+            args["started_speaking_at"] = started
         state.emit(
             AGENT_TURN,
             "assistant",
-            args_redacted={"interrupted": item.interrupted},
-            result_summary=(item.text_content or "")[:1000],
+            args_redacted=args,
+            result_summary=(item.text_content or "")[:AGENT_TEXT_LIMIT],
         )
 
     return on_item

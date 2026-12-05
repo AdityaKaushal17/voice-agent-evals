@@ -10,7 +10,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from sim.caller import play_call
-from sim.schema import Call, personas, write_json
+from sim.schema import Call, full_transcript, personas, write_json
 
 
 async def run(args):
@@ -49,6 +49,7 @@ async def run(args):
                 # Provider exceptions may contain response data. Keep output private and bounded.
                 call.error = type(error).__name__
             call.elapsed_seconds = time.monotonic() - start
+            call.transcript = full_transcript(call)
             write_json(dest / (persona.id + ".json"), call)
             print(persona.id, call.outcome, call.error or "", flush=True)
             return call

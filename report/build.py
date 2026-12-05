@@ -60,12 +60,23 @@ def build(card, dest, real=None):
             ("Compliance violations", "compliance_violations", ""),
             ("Response p95", "latency_p95_ms", " ms"),
             ("Barge-in p95", "barge_in_p95_ms", " ms"),
+            ("Figures misheard by caller STT (not gated)", "stt_mismatch", ""),
         ]
+        if key in metrics
     )
+    sources = {"agent_text": "agent text", "caller_stt": "caller STT"}
+
+    def mismatch_cell(r):
+        if r.get("stt_mismatch") is None:
+            return "n/a"
+        listed = ", ".join(r.get("stt_mismatches", []))
+        return f"{r['stt_mismatch']}" + (f" ({h(listed)})" if listed else "")
+
     rows = "".join(
         f"<tr><td>{h(r['id'])}</td><td>{h(r['category'])}</td><td>"
         + ("Pass" if r["success"] else "Fail")
-        + "</td></tr>"
+        + f"</td><td>{h(sources.get(r.get('grounding_source'), 'n/a'))}</td>"
+        + f"<td>{mismatch_cell(r)}</td></tr>"
         for r in card["rows"]
     )
     issues = "".join(
@@ -81,7 +92,11 @@ def build(card, dest, real=None):
         f"<h1>EMI voice evals</h1><p>{h(card['created_at'])} · {h(run_id)}</p>"
         f"<section>{tiles}</section><p><small>{h(', '.join(models))}</small></p>"
         f"<h2>Caller scenarios</h2><div class='scroll'><table><tr><th>Persona</th><th>Suite</th>"
-        f"<th>Result</th></tr>{rows}</table></div><h2>Failures</h2>"
+        f"<th>Result</th><th>Figures checked in</th><th>STT figure mismatches</th></tr>"
+        f"{rows}</table></div><p><small>Figures are checked in the agent's own text; the "
+        f"caller's speech-to-text is the fallback when that is missing. STT figure mismatches "
+        f"are figures the caller's transcript got wrong; they are reported, not gated.</small>"
+        f"</p><h2>Failures</h2>"
         f"{issues or '<p>None recorded.</p>'}"
         "<h2>Real users</h2>"
     )

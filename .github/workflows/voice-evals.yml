@@ -78,9 +78,11 @@ jobs:
         if: always()
         with:
           name: scorecard
+          # Scorecard, manifest and one JSON per call with its full transcript (agent text,
+          # caller speech-to-text, timestamps). Synthetic callers only; not published to Pages.
           path: |
             docs/
-            runs/ci-*/scorecard.json
+            runs/ci-*/*.json
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
         if: env.EVAL_SUITE == 'all' && github.ref == 'refs/heads/main'
         with:

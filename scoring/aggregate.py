@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -24,6 +25,9 @@ async def aggregate(folder, evaluate=judge):
         if call.persona.id != id_ or call.source != manifest["source"]:
             raise ValueError("call identity or source does not match manifest")
         result = check(call)
+        # The utterance behind a figure or compliance failure, so the report quotes it rather
+        # than the call's last line. Kept out of the row unless the excerpt is published.
+        evidence_excerpt = result.pop("evidence_excerpt")
         failures = list(result["failures"])
         verdict = None
         if "incomplete call evidence" not in failures and "call error" not in failures:
@@ -54,8 +58,9 @@ async def aggregate(folder, evaluate=judge):
                 ),
                 "elapsed_seconds": call.elapsed_seconds,
                 "reasons": verdict.reasons if verdict else [],
-                "excerpt": next(
-                    (t.text[:200] for t in reversed(call.turns) if t.role == "agent"), ""
+                "excerpt": (
+                    evidence_excerpt
+                    or next((t.text[:200] for t in reversed(call.turns) if t.role == "agent"), "")
                 )
                 if failures and call.source != "real_user"
                 else "",
@@ -65,6 +70,9 @@ async def aggregate(folder, evaluate=judge):
         interruptions.extend(call.barge_in_ms)
     count = len(rows)
     claims = sum(r["claims"] for r in rows)
+    # Not gated: how often the caller's transcript got a figure wrong. None when no call had
+    # agent text to compare against.
+    mismatches = [r["stt_mismatch"] for r in rows if r["stt_mismatch"] is not None]
     metrics = {
         "calls": count,
         "compliance_violations": sum(r["compliance"] for r in rows),
@@ -75,6 +83,7 @@ async def aggregate(folder, evaluate=judge):
         "latency_p95_ms": percentile(latency, 0.95),
         "barge_in_p95_ms": percentile(interruptions, 0.95),
         "elapsed_minutes": sum(r["elapsed_seconds"] for r in rows) / 60,
+        "stt_mismatch": sum(mismatches) if mismatches else None,
     }
     groups = {}
     for r in rows:
@@ -84,6 +93,7 @@ async def aggregate(folder, evaluate=judge):
     scorecard = {
         **manifest,
         "metrics": metrics,
+        "grounding_sources": dict(Counter(r["grounding_source"] for r in rows)),
         "groups": groups,
         "rows": rows,
         "judge_model": os.getenv("JUDGE_MODEL"),

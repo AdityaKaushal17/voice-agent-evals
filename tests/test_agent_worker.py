@@ -160,8 +160,23 @@ def test_agent_turns_become_eval_events():
             item=ChatMessage(role="assistant", content=["Your EMI is ₹2,833.33."], interrupted=True)
         )
     )
+    on_item(
+        ConversationItemAddedEvent(
+            item=ChatMessage(
+                role="assistant",
+                content=["Due 5 January 2027. " + "x" * 2000],
+                metrics={"started_speaking_at": 1700000000.5},
+            )
+        )
+    )
     assert [(e.type, e.name, e.args_redacted, e.result_summary) for e in state.events] == [
-        (AGENT_TURN, "assistant", {"interrupted": True}, "Your EMI is ₹2,833.33.")
+        (AGENT_TURN, "assistant", {"interrupted": True}, "Your EMI is ₹2,833.33."),
+        (
+            AGENT_TURN,
+            "assistant",
+            {"interrupted": False, "started_speaking_at": 1700000000.5},
+            "Due 5 January 2027. " + "x" * 2000,  # long replies are kept whole for grounding
+        ),
     ]
 
 

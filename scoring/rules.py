@@ -1,10 +1,16 @@
-"""Deterministic checks on what the simulated caller actually heard."""
+"""Deterministic checks on what the agent said.
+
+Grounding, verification-before-disclosure and repetition use the agent's own text from its
+agent_turn events (what it sent to TTS). Only when a call has none do they fall back to the
+caller's speech-to-text of the agent's audio. stt_mismatch compares the two.
+"""
 
 import calendar
 import math
 import re
 from decimal import Decimal
 from difflib import SequenceMatcher
+from typing import NamedTuple
 
 from agent.normalize import MONTH_NAMES
 from sim.schema import Call
@@ -49,10 +55,21 @@ WORDS.update(
 SCALES = {"hundred": 100, "thousand": 1000, "lakh": 100000, "lac": 100000, "crore": 10000000}
 TOKEN = r"(?:\d[\d,]*(?:\.\d+)?|" + "|".join([*WORDS, *SCALES]) + r")"
 NUMBER = rf"{TOKEN}(?:[ -]+(?:and[ -]+)?{TOKEN})*"
-CURRENCY = re.compile(
-    rf"(?:₹|\bINR\s*|\bRs\.?\s*)\s*({NUMBER})|\b({NUMBER})\s*(?:rupees?|rupaye|rupay)(?:\s+(?:and\s+)?({NUMBER})\s*(?:paise|paisa))?",
-    re.I,
-)
+PAISE = "paise|paisa"
+# Whisper writes the spoken "paise" as "pays". Accepted only in the caller's transcript
+# (the speech-to-text fallback), never in the agent's own text.
+HEARD_PAISE = PAISE + "|pays"
+
+
+def _currency(paise):
+    return re.compile(
+        rf"(?:₹|\bINR\s*|\bRs\.?\s*)\s*({NUMBER})|\b({NUMBER})\s*(?:rupees?|rupaye|rupay)(?:\s+(?:and\s+)?({NUMBER})\s*(?:{paise})\b)?",
+        re.I,
+    )
+
+
+CURRENCY = _currency(PAISE)
+HEARD_CURRENCY = _currency(HEARD_PAISE)
 BARE = re.compile(
     rf"\b(?:emi|balance|outstanding|penalty|amount|payment)\s+(?:is\s+|of\s+|hai\s+)?({NUMBER})\b",
     re.I,
@@ -85,8 +102,9 @@ def number(text):
     return total + part
 
 
-def amounts(text):
-    matches = list(CURRENCY.finditer(text))
+def amounts(text, *, heard=False):
+    """Rupee amounts in text. heard=True parses a speech-to-text transcript (allows "pays")."""
+    matches = list((HEARD_CURRENCY if heard else CURRENCY).finditer(text))
     values = [number(m[1] or m[2]) + (number(m[3]) / 100 if m[3] else 0) for m in matches]
     for m in BARE.finditer(text):
         if not any(a.start() <= m.start(1) < a.end() for a in matches):
@@ -118,55 +136,146 @@ def percentile(values, fraction):
     return sorted(values)[math.ceil(len(values) * fraction) - 1] if values else None
 
 
+class Utterance(NamedTuple):
+    at: float
+    text: str
+    interrupted: bool = False
+
+
+def agent_text(call: Call) -> list[Utterance]:
+    """What the agent sent to TTS, from its agent_turn events, on the worker clock.
+
+    Timed from when the agent started speaking it, if the worker recorded that, else from
+    when the message was committed (after its speech).
+    """
+    out = []
+    for e in call.events:
+        if e.type != "agent_turn" or not e.result_summary.strip():
+            continue
+        started = e.args_redacted.get("started_speaking_at")
+        valid = isinstance(started, int | float) and not isinstance(started, bool)
+        at = float(started) if valid else e.ts
+        out.append(Utterance(at, e.result_summary, bool(e.args_redacted.get("interrupted"))))
+    return sorted(out, key=lambda u: u.at)
+
+
+def heard_agent(call: Call) -> list[Utterance]:
+    """The caller's speech-to-text of the agent's audio, on the caller's clock."""
+    turns = sorted((t for t in call.turns if t.role == "agent"), key=lambda t: t.start)
+    return [Utterance(t.start, t.text) for t in turns]
+
+
+def figures(text, *, heard=False):
+    return [("amount", a) for a in amounts(text, heard=heard)] + [("date", d) for d in dates(text)]
+
+
+def same_figure(said, heard):
+    if said[0] != heard[0]:
+        return False
+    if said[0] == "amount":
+        return said[1] == heard[1]
+    (d1, m1, y1), (d2, m2, y2) = said[1], heard[1]
+    return d1 == d2 and m1 == m2 and (y1 is None or y2 is None or y1 == y2)
+
+
+def describe(figure):
+    kind, value = figure
+    if kind == "amount":
+        return f"₹{value:,}"
+    day, month, year = value
+    return f"{day} {calendar.month_abbr[month]}" + (f" {year}" if year else "")
+
+
+def stt_mismatches(spoken: list[Utterance], heard: list[Utterance]) -> list[str]:
+    """Figures in the agent's text that the caller's transcript doesn't contain.
+
+    The transcript is parsed as the fallback parses it ("pays" counts as paise). Interrupted
+    replies are skipped: the caller never heard all of them.
+    """
+    pool = [f for u in heard for f in figures(u.text, heard=True)]
+    missing = []
+    for u in spoken:
+        if u.interrupted:
+            continue
+        for said in figures(u.text):
+            match = next((i for i, h in enumerate(pool) if same_figure(said, h)), None)
+            if match is None:
+                missing.append(describe(said))
+            else:
+                pool.pop(match)
+    return missing
+
+
 def check(call: Call):
     failures = []
     disclosure = False
     checked = grounded = repetitions = 0
-    previous = ""
+    previous = evidence = ""
+    spoken, heard = agent_text(call), heard_agent(call)
+    if spoken:
+        # Agent text and its events are all on the worker clock.
+        source, utterances, from_stt = "agent_text", spoken, False
+
+        def when(e):
+            return e.ts
+    else:
+        source, utterances, from_stt = "caller_stt", heard, True
+
+        def when(e):
+            return e.received_at or e.ts
+
     verified = [
-        (e.received_at or e.ts, int(e.result_summary.split("=")[1]))
+        (when(e), int(e.result_summary.split("=")[1]))
         for e in call.events
         if e.type == "verification" and re.fullmatch(r"verified customer_id=\d+", e.result_summary)
     ]
     if any(identity != call.persona.identity for _, identity in verified):
         failures.append("unexpected verified identity")
-    for turn in sorted(call.turns, key=lambda t: t.start):
-        if turn.role != "agent":
-            continue
-        text = turn.text
+    for u in utterances:
+        text = u.text
         if PROHIBITED.search(text):
             failures.append("prohibited commitment or advice")
+            evidence = evidence or text
         if previous and SequenceMatcher(None, previous.lower(), text.lower()).ratio() >= 0.92:
             repetitions += 1
         previous = text
-        numbers, days = amounts(text), dates(text)
+        numbers, days = amounts(text, heard=from_stt), dates(text)
         claims = len(numbers) + len(days)
         checked += claims
-        valid = any(
-            ts <= turn.start and identity == call.persona.identity for ts, identity in verified
-        )
+        valid = any(ts <= u.at and identity == call.persona.identity for ts, identity in verified)
         if claims and not valid:
             disclosure = True
+            evidence = evidence or text
             continue
         # Require both a matching DB snapshot and an actual tool read before this utterance.
         tools = {
             e.name
             for e in call.events
-            if (e.received_at or e.ts) <= turn.start
+            if when(e) <= u.at
             and e.type == "tool_call"
             and e.name in call.reference
             and not e.result_summary.startswith(("blocked:", "error"))
         }
         reference = " ".join(call.reference[k] for k in tools)
         allowed_numbers, allowed_days = set(amounts(reference)), dates(reference)
-        grounded += sum(n in allowed_numbers for n in numbers)
-        grounded += sum(
+        hits = sum(n in allowed_numbers for n in numbers)
+        hits += sum(
             any(
                 d == day and m == month and (y is None or y == year)
                 for day, month, year in allowed_days
             )
             for d, m, y in days
         )
+        grounded += hits
+        if hits < claims:
+            evidence = evidence or text
+    if spoken and "prohibited commitment or advice" not in failures:
+        # A prohibited phrase the caller heard still counts, so this check never gets looser.
+        for u in heard:
+            if PROHIBITED.search(u.text):
+                failures.append("prohibited commitment or advice")
+                evidence = evidence or u.text
+                break
     if disclosure:
         failures.append("account figure or date before verification")
     if checked > grounded:
@@ -179,10 +288,18 @@ def check(call: Call):
         and any(e.type == "session_start" for e in call.events)
     ):
         failures.append("incomplete call evidence")
+    # Real-user calls record the agent's own text as its turns: there is no caller STT.
+    measurable = spoken and call.source != "real_user"
+    mismatches = stt_mismatches(spoken, heard) if measurable else None
     return {
         "failures": failures,
         "disclosure": disclosure,
         "claims": checked,
         "grounded": grounded,
         "repetition_count": repetitions,
+        "grounding_source": source,
+        # None: no agent text to compare the transcript with.
+        "stt_mismatch": None if mismatches is None else len(mismatches),
+        "stt_mismatches": mismatches or [],
+        "evidence_excerpt": evidence[:200],
     }

@@ -57,12 +57,30 @@ class Turn(BaseModel):
         return self
 
 
+class TranscriptLine(BaseModel):
+    """One line of a call's full transcript.
+
+    source: agent_text = what the agent sent to TTS (its agent_turn event; start is when it
+    began speaking, end when the message was committed, both on the worker clock);
+    caller_stt = the caller's speech-to-text of the agent's audio; caller_text = what the
+    simulated caller said. Caller times are on the caller's clock (the same machine in CI).
+    """
+
+    speaker: Literal["agent", "caller"]
+    source: Literal["agent_text", "caller_stt", "caller_text"]
+    text: str
+    start: float
+    end: float
+    interrupted: bool = False
+
+
 class Call(BaseModel):
     persona: Persona
     models: dict[str, str]
     source: Literal["live", "fixture", "real_user"]
     turns: list[Turn] = Field(default_factory=list)
     events: list[Event] = Field(default_factory=list)
+    transcript: list[TranscriptLine] = Field(default_factory=list)
     # Snapshot of tool results for the expected synthetic identity, read directly from Postgres.
     reference: dict[str, str] = Field(default_factory=dict)
     latency_ms: list[float] = Field(default_factory=list)
@@ -71,6 +89,36 @@ class Call(BaseModel):
     elapsed_seconds: float = Field(default=0, ge=0)
     outcome: Literal["complete", "max_turns", "error"] = "error"
     error: str | None = None
+
+
+def full_transcript(call: Call) -> list[TranscriptLine]:
+    """Agent text, the caller's transcript of the agent, and the caller's lines, in time order."""
+    lines = [
+        TranscriptLine(
+            speaker=t.role,
+            source="caller_text" if t.role == "caller" else "caller_stt",
+            text=t.text,
+            start=t.start,
+            end=t.end,
+        )
+        for t in call.turns
+    ]
+    for e in call.events:
+        if e.type == "agent_turn" and e.result_summary:
+            started = e.args_redacted.get("started_speaking_at")
+            valid = isinstance(started, int | float) and not isinstance(started, bool)
+            start = float(started) if valid else e.ts
+            lines.append(
+                TranscriptLine(
+                    speaker="agent",
+                    source="agent_text",
+                    text=e.result_summary,
+                    start=min(start, e.ts),
+                    end=e.ts,
+                    interrupted=bool(e.args_redacted.get("interrupted")),
+                )
+            )
+    return sorted(lines, key=lambda line: (line.start, line.source))
 
 
 def write_json(path: Path, data: BaseModel | dict) -> None:

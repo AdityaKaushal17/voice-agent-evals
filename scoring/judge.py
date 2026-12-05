@@ -30,6 +30,9 @@ async def judge(call, cache: Path):
             "goal": call.persona.goal,
             "criteria": call.persona.success_criteria,
             "turns": [[t.role, t.text] for t in sorted(call.turns, key=lambda t: t.start)],
+            # The expected customer's account records, read straight from the database, so
+            # "correct amount" criteria can be judged at all. Empty for unverified personas.
+            "records": call.reference,
         },
         ensure_ascii=False,
     )

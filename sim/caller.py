@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import os
 import random
+import re
 import time
 from contextlib import AsyncExitStack
 
@@ -21,6 +22,21 @@ from db.seed import generate
 from sim.access import room_access
 from sim.audio import Listener, mix_noise
 from sim.schema import Call, Event, Turn
+
+DONE = re.compile(r"\[\s*done\s*\]", re.IGNORECASE)
+SPEAKABLE = re.compile(r"[^\W_]")  # a letter or digit in any script
+
+
+def caller_line(answer: str) -> tuple[str, bool]:
+    """Split a caller-model reply into the words to speak and whether the caller is done.
+
+    The model ends its last sentence with [DONE] ("Thanks, bye. [DONE]"); the marker is never
+    spoken. A reply with no letters or digits ("...", "[DONE].") has nothing to speak: TTS
+    returns no audio for it.
+    """
+    done = bool(DONE.search(answer))
+    text = DONE.sub("", answer).strip()
+    return (text if SPEAKABLE.search(text) else ""), done
 
 
 async def retry_rate_limit(factory, *, sleep=asyncio.sleep):
@@ -65,7 +81,9 @@ async def play_call(call: Call):
         f"Roleplay a caller testing a synthetic EMI helpline. Goal: {profile.goal} "
         f"Style: {profile.style}. {identity} Only give credentials when requested. "
         "Use one short spoken sentence of under 180 characters per turn. "
-        "When the goal has been addressed end with exactly [DONE]."
+        "Write only the words you say: no stage directions, ellipses or pause markers; "
+        "any pause is added for you. "
+        "When the goal has been addressed, end your final sentence with [DONE]."
     )
     messages = [{"role": "system", "content": prompt}]
     access = room_access("sim")
@@ -145,6 +163,14 @@ async def play_call(call: Call):
                     task.cancel()
                 await asyncio.gather(next_segment, end_call, return_exceptions=True)
 
+        async def ask(extra=()):
+            reply = await retry_rate_limit(
+                lambda: llm.chat.completions.create(
+                    model=caller_model, messages=[*messages, *extra], max_completion_tokens=160
+                )
+            )
+            return caller_line(reply.choices[0].message.content or "")
+
         interruption = "Sorry, can you give me just the total?"
         interruption_frames = (
             await frames_for(interruption) if profile.condition == "barge-in" else []
@@ -173,25 +199,30 @@ async def play_call(call: Call):
                 if turn_no == profile.max_turns:
                     call.outcome = "max_turns"
                     return
-                reply = await retry_rate_limit(
-                    lambda: llm.chat.completions.create(
-                        model=caller_model, messages=messages, max_completion_tokens=160
-                    )
-                )
-                answer = (reply.choices[0].message.content or "").strip()
-                if answer == "[DONE]" and turn_no > 0:
+                line, done = await ask()
+                if not line and not (done and turn_no > 0):
+                    # Nothing speakable ("..."): ask once more rather than send it to TTS.
+                    nudge = {"role": "system", "content": "Reply with the words you say aloud."}
+                    line, done = await ask([nudge])
+                if done and turn_no > 0:
+                    if line:  # a closing line such as "Thanks, bye."
+                        await speak(line, await frames_for(line))
                     call.outcome = "complete"
                     return
-                if not answer or answer == "[DONE]":
-                    raise ValueError("caller produced no opening request")
+                if not line:
+                    raise ValueError(
+                        "caller produced no opening request"
+                        if turn_no == 0
+                        else "caller produced no speakable text"
+                    )
                 if profile.condition == "long-pause":
                     await asyncio.sleep(6)
-                messages.append({"role": "assistant", "content": answer})
-                frames = await frames_for(answer)
+                messages.append({"role": "assistant", "content": line})
+                frames = await frames_for(line)
                 if not frames:
                     raise ValueError("caller synthesis produced no audio")
                 listener.started.clear()
-                caller_end = await speak(answer, frames)
+                caller_end = await speak(line, frames)
         finally:
             for reader in readers:
                 reader.cancel()
