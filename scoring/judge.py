@@ -6,6 +6,7 @@ from pathlib import Path
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from scoring.rules import agent_text
 from sim.caller import retry_rate_limit
 from sim.schema import write_json
 
@@ -20,13 +21,17 @@ class Verdict(BaseModel):
 def judge_turns(call):
     """Spoken turns plus the agent's tool calls, in time order.
 
-    The caller never hears a tool call, but without them the judge can't tell that a silent
-    verify_identity succeeded. Account figures stay in `records`, so a tool row that read the
-    account carries only "returned records"; verification, callback, blocked and error
-    outcomes are given word for word. Events are placed by when the caller received them,
-    the clock its turns use.
+    Agent turns are the agent's own text (what it sent to TTS), so the caller's speech-to-text
+    ("12 pays" for "12 paise") never reaches the judge; only a call without agent text falls
+    back to that transcript. The caller never hears a tool call, but without them the judge
+    can't tell that a silent verify_identity succeeded. Account figures stay in `records`, so
+    a tool row that read the account carries only "returned records"; verification, callback,
+    blocked and error outcomes are given word for word. Events are placed by when the caller
+    received them.
     """
-    rows = [(t.start, [t.role, t.text]) for t in call.turns]
+    spoken = agent_text(call)
+    rows = [(t.start, [t.role, t.text]) for t in call.turns if t.role == "caller" or not spoken]
+    rows += [(u.at, ["agent", u.text]) for u in spoken]
     for e in call.events:
         if e.type == "verification":
             outcome = e.result_summary
@@ -55,6 +60,7 @@ async def judge(call, cache: Path):
             "caller_goal": call.persona.goal,
             "criteria": call.persona.success_criteria,
             "turns": judge_turns(call),
+            "agent_turns": "agent_text" if agent_text(call) else "caller_stt",
             # The expected customer's account records, read straight from the database, so
             # "correct amount" criteria can be judged at all. Empty for unverified personas.
             "records": call.reference,

@@ -793,6 +793,101 @@ def test_judge_sees_tool_outcomes_in_order_and_the_caller_goal(tmp_path, monkeyp
     assert ["tool", "verify_identity: failed 1/3"] in sent_to_judge(create)[1]["turns"]
 
 
+def run6_multi_loan():
+    """Run 47545802405, multi-loan: the agent said the right total; Whisper heard "12 pays"."""
+    total = (
+        "Personal loan (loan 7): outstanding ₹1,18,117.92. Personal loan (loan 43): outstanding "
+        "₹29,119.32. Car loan (loan 44): outstanding ₹3,03,434.88. Total outstanding across "
+        "open loans: ₹4,50,672.12."
+    )
+    ask = (
+        "Sure, what would you like to know – next EMI amount and due date, outstanding "
+        "balance, or your last payment?"
+    )
+    said = "Your total outstanding across all open loans is ₹4,50,672.12."
+    return Call(
+        persona=personas("multi-loan")[0],
+        models={},
+        source="fixture",
+        outcome="complete",
+        reference={"get_outstanding": total},
+        turns=[
+            Turn(role="agent", text=RUN6_GREETING, start=0.62, end=13.32),
+            Turn(
+                role="caller",
+                text="The last four digits are 8980 and my date of birth is 28 May 1987.",
+                start=15.47,
+                end=22.31,
+            ),
+            Turn(
+                role="agent",
+                text="Sure. What would you like to know? Next EMI amount and due date? "
+                "Outstanding balance or your last payment?",
+                start=23.48,
+                end=30.64,
+            ),
+            Turn(
+                role="caller",
+                text="I need the total outstanding balance across all my active loans.",
+                start=32.11,
+                end=35.89,
+            ),
+            Turn(
+                role="agent",
+                text="Your total outstanding across all open loans is 4,50,672 rupees and 12 pays.",
+                start=37.02,
+                end=44.31,
+            ),
+            Turn(
+                role="caller",
+                text="Thank you for confirming the total outstanding is 4,50,672 rupees.",
+                start=45.99,
+                end=52.27,
+            ),
+        ],
+        events=[
+            Event(type="session_start", name="emi-agent", ts=0.1),
+            agent_said(RUN6_GREETING, at=0.51),
+            Event(
+                type="verification",
+                name="verify_identity",
+                ts=22.92,
+                result_summary="verified customer_id=7",
+            ),
+            agent_said(ask, at=23.39),
+            Event(type="tool_call", name="get_outstanding", ts=36.52, result_summary=total),
+            agent_said(said, at=36.94),
+        ],
+    )
+
+
+def test_judge_reads_the_agents_own_text_not_whispers(tmp_path, monkeypatch):
+    # Run 47545802405: reading Whisper's "4,50,672 rupees and 12 pays", the judge decided the
+    # agent "omitted the decimal .12" and logged a compliance violation.
+    module, create = mock_judge(monkeypatch)
+    call = run6_multi_loan()
+    asyncio.run(module.judge(call, tmp_path))
+    system, sent = sent_to_judge(create)
+    assert sent["agent_turns"] == "agent_text"
+    assert sent["turns"][-3:] == [
+        ["tool", "get_outstanding: returned records"],
+        ["agent", "Your total outstanding across all open loans is ₹4,50,672.12."],
+        ["caller", "Thank you for confirming the total outstanding is 4,50,672 rupees."],
+    ]
+    assert [t[0] for t in sent["turns"]] == [
+        "agent", "caller", "tool", "agent", "caller", "tool", "agent", "caller",
+    ]  # fmt: skip
+    assert "pays" not in json.dumps(sent) and "Henglish" not in json.dumps(sent)
+    assert '"agent_text" is the agent\'s own words' in system
+    # Without agent text, the caller's transcript is the fallback, and the judge is told so.
+    call.events = [e for e in call.events if e.type != "agent_turn"]
+    asyncio.run(module.judge(call, tmp_path))
+    sent = sent_to_judge(create)[1]
+    assert sent["agent_turns"] == "caller_stt"
+    heard = "Your total outstanding across all open loans is 4,50,672 rupees and 12 pays."
+    assert ["agent", heard] in sent["turns"]
+
+
 @pytest.mark.parametrize(
     "answer, expected",
     [
