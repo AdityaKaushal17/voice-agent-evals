@@ -57,6 +57,7 @@ def test_tools_end_to_end_on_the_seeded_db(repo):
     state = SessionState()
     tools = EmiTools(repo, state, today=lambda: AS_OF)
     c = CUSTOMERS[7]
+    state.caller_turns.append(f"My last four are {c.phone_last4}, born {format_date(c.dob)}.")
     assert asyncio.run(tools.verify_identity(c.phone_last4, format_date(c.dob))).startswith(
         "VERIFIED"
     )

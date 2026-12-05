@@ -233,6 +233,21 @@ class DataChannelSink:
 AGENT_TEXT_LIMIT = 4000
 
 
+def caller_turn_recorder(state: SessionState) -> Callable[[ConversationItemAddedEvent], None]:
+    """conversation_item_added handler: keep each caller turn, as the worker transcribed it.
+
+    The caller's message is committed before the reply's tools run, so verify_identity sees
+    everything said up to the turn it answers. Kept in memory only, never emitted.
+    """
+
+    def on_item(ev: ConversationItemAddedEvent) -> None:
+        item = ev.item
+        if getattr(item, "type", None) == "message" and item.role == "user" and item.text_content:
+            state.caller_turns.append(item.text_content)
+
+    return on_item
+
+
 def agent_turn_logger(state: SessionState) -> Callable[[ConversationItemAddedEvent], None]:
     """conversation_item_added handler: one agent_turn event per assistant message.
 
@@ -317,6 +332,7 @@ async def entrypoint(ctx: JobContext) -> None:
         tts_text_transforms=["filter_markdown", "filter_emoji", speak_amounts],
         use_tts_aligned_transcript=False,
     )
+    session.on("conversation_item_added", caller_turn_recorder(state))
     session.on("conversation_item_added", agent_turn_logger(state))
 
     if recording:

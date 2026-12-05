@@ -12,6 +12,8 @@ from agent.normalize import (
     parse_dob,
     speak_amounts,
     speak_text,
+    spoken_dates,
+    spoken_last4s,
 )
 
 TODAY = dt.date(2026, 11, 28)
@@ -171,3 +173,45 @@ def test_speak_amounts_does_not_hold_back_plain_text():
     out = asyncio.run(_collect(chunks))
     assert out[:2] == ["Hello there, ", "how can "]  # flushed as they arrive
     assert "".join(out) == "".join(chunks)
+
+
+@pytest.mark.parametrize(
+    "said, last4s",
+    [
+        ("The last four are 4394 and my date of birth is 20 December 1978", {"4394"}),
+        ("4394 20 December 1978", {"4394"}),  # run together with the date
+        ("four three nine four", {"4394"}),
+        ("43 94", {"4394"}),
+        ("4, 3, 9, 4", {"4394"}),
+        ("double five six seven", {"5567"}),
+        ("char teen nau char", {"4394"}),
+        ("born 20/12/1978, last four 1563", {"1563"}),
+        ("my number is 98765 43210", {"8765", "3210"}),  # a full number: its last four
+        # A date or an amount is not a last four.
+        ("My date of birth is 20 December 1978.", set()),
+        ("December 20, 1978", set()),
+        ("twentieth of December nineteen seventy eight", set()),
+        ("20 12 1978", set()),
+        ("Your next EMI is ₹2,833.33, due on 28 December 2026.", set()),
+        ("The total is 4,50,672 rupees and 12 paise.", set()),
+        ("I am ready to provide the requested verification details now.", set()),
+    ],
+)
+def test_spoken_last4s_finds_only_what_was_said(said, last4s):
+    assert spoken_last4s(said) == last4s
+
+
+@pytest.mark.parametrize(
+    "said, dates",
+    [
+        ("The last four are 4394 and my date of birth is 20 December 1978", {(1978, 12, 20)}),
+        ("4394 20 December 1978", {(1978, 12, 20)}),
+        ("My last four are 8980 and my date of birth is twenty eighth May 1987.", {(1987, 5, 28)}),
+        ("1563, born the 13th of November 1955", {(1955, 11, 13)}),
+        ("born 20/12/1978, last four 1563", {(1978, 12, 20)}),
+        ("I am ready to provide the requested verification details now.", set()),
+        ("char teen nau char", set()),
+    ],
+)
+def test_spoken_dates_finds_a_date_inside_a_sentence(said, dates):
+    assert spoken_dates(said, today=TODAY) == {dt.date(*d) for d in dates}

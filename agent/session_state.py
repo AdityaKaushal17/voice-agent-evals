@@ -48,6 +48,9 @@ class SessionState:
     verified_customer_id: int | None = None
     failed_attempts: int = 0
     callback_id: int | None = None  # set once a callback is logged, so it's logged only once
+    # What the caller said on this call (the worker's transcript of each turn). verify_identity
+    # accepts only details found here. Holds credentials: never emitted or logged.
+    caller_turns: list[str] = field(default_factory=list, repr=False)
     events: list[EvalEvent] = field(default_factory=list)
     sinks: list[EventSink] = field(default_factory=list, repr=False)
     clock: Callable[[], float] = field(default=time.time, repr=False)

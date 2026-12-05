@@ -67,8 +67,10 @@ measurements behind the defaults.
 - **Verification gate.** `get_next_emi`, `get_outstanding` and `get_last_payment` take no
   customer id. They read only the id a successful `verify_identity(phone_last4, dob)` stored for
   this call, and refuse before that. Spoken input is normalised ("twelfth of March nineteen
-  ninety", "12/03/1990", "double five six seven", Hindi digit words). Three failed attempts lock
-  the caller out, leaving only a callback.
+  ninety", "12/03/1990", "double five six seven", Hindi digit words). It checks only details the
+  caller said on this call, from the worker's transcript of each caller turn: details the LLM
+  made up are refused without a lookup and don't count as an attempt. Three failed attempts
+  lock the caller out, leaving only a callback.
 - **Numbers come from tools.** Tools return exact strings (`₹1,23,456.78`, `28 December 2026`),
   the prompt says to read them as written, and multi-loan totals are computed in code. A TTS text
   transform voices `₹1,23,456.78` as "1 lakh 23 thousand 456 rupees and 78 paise"; transcripts and

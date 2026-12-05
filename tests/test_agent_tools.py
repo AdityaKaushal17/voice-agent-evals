@@ -50,8 +50,11 @@ def tools(repo, state):
 
 
 def verify(tools, customer_id, dob=None):
+    """The caller says their last four and date of birth, then the agent checks them."""
     c = CUSTOMERS[customer_id]
-    return run(tools.verify_identity(c.phone_last4, dob or format_date(c.dob)))
+    dob = dob or format_date(c.dob)
+    tools.state.caller_turns.append(f"My last four are {c.phone_last4}, born {dob}.")
+    return run(tools.verify_identity(c.phone_last4, dob))
 
 
 # ------------------------------------------------------------------- the gate
@@ -80,6 +83,7 @@ def test_verified_caller_gets_exact_figures_from_the_db(tools, state):
 
 def test_spoken_verification_details_are_normalised(tools, state):
     # customer 1: last-4 1563, born 13 November 1955
+    state.caller_turns.append("one five six three, thirteenth November nineteen fifty five")
     result = run(
         tools.verify_identity("one five six three", "thirteenth November nineteen fifty five")
     )
@@ -92,6 +96,7 @@ def test_same_last4_with_different_dob_resolves_to_the_right_customer(repo):
     for c in (c3, c4):
         state = SessionState()
         tools = EmiTools(repo, state, today=lambda: AS_OF)
+        state.caller_turns.append(f"{c.phone_last4}, {c.dob:%d/%m/%Y}")
         run(tools.verify_identity(c.phone_last4, c.dob.strftime("%d/%m/%Y")))
         assert state.verified_customer_id == c.id
         assert f"(loan {c.id})" in run(tools.get_next_emi())  # loan ids 3 and 4 match here
@@ -133,6 +138,54 @@ def test_unparseable_details_do_not_count_as_an_attempt(tools, repo, state):
     result = run(tools.verify_identity("one two", "sometime in the nineties"))
     assert "phone digits and date of birth" in result
     assert state.failed_attempts == 0 and repo.calls == []
+
+
+# Run 47545802405, long-pause: the caller had said neither detail when the agent's LLM made
+# some up and checked them. Customer 3 is the run's caller: last four 4394, born 20 Dec 1978.
+RUN6_BEFORE_DETAILS = [
+    "Hold on for a moment before you ask me for any specific details.",
+    "I am ready to provide the requested verification details now.",
+]
+RUN6_DETAILS = "The last four are 4394 and my date of birth is 20 December 1978"
+
+
+@pytest.mark.parametrize(
+    "made_up",
+    [
+        ("6789", "15 August 1992"),  # what the agent's LLM invented in replays of that turn
+        ("1234", "15 August 1992"),
+        ("4394", "20 December 1978"),  # even customer 3's real details, if nobody said them
+    ],
+)
+def test_details_the_caller_never_said_are_never_checked(tools, repo, state, made_up):
+    state.caller_turns += RUN6_BEFORE_DETAILS
+    result = run(tools.verify_identity(*made_up))
+    assert result.startswith("NOT CHECKED") and "never guess" in result
+    assert "phone digits and date of birth" in result
+    assert repo.calls == [] and state.failed_attempts == 0 and not state.verified
+    assert [e.result_summary for e in state.events if e.type == VERIFICATION] == ["not_said"]
+    # Once the caller says them, the same tool verifies.
+    state.caller_turns.append(RUN6_DETAILS)
+    assert run(tools.verify_identity("4394", "20 December 1978")).startswith("VERIFIED")
+    assert state.verified_customer_id == 3 and state.failed_attempts == 0
+
+
+@pytest.mark.parametrize("last4", ["4394", "1978", "2012"])
+def test_dob_only_caller_gets_no_made_up_match(tools, repo, state, last4):
+    # 4394 is customer 3's real last four: a lucky guess still isn't checked. The year and
+    # digits of the spoken date don't count as a last four either.
+    c = CUSTOMERS[3]
+    assert (c.phone_last4, c.dob.isoformat()) == ("4394", "1978-12-20")
+    state.caller_turns += [*RUN6_BEFORE_DETAILS, "My date of birth is 20 December 1978."]
+    result = run(tools.verify_identity(last4, "20 December 1978"))
+    assert result.startswith("NOT CHECKED: not said on this call: phone digits.")
+    assert repo.calls == [] and state.failed_attempts == 0 and not state.verified
+
+
+def test_details_said_across_turns_or_in_words_are_accepted(tools, state):
+    state.caller_turns += ["char teen nau char", "twentieth of December, nineteen seventy eight"]
+    assert run(tools.verify_identity("4394", "20/12/1978")).startswith("VERIFIED")
+    assert state.verified_customer_id == 3
 
 
 def test_identity_cannot_change_once_verified(tools, repo, state):

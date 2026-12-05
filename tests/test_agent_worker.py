@@ -180,6 +180,16 @@ def test_agent_turns_become_eval_events():
     ]
 
 
+def test_caller_turns_are_kept_for_verification_but_never_emitted():
+    state = SessionState()
+    on_item = worker.caller_turn_recorder(state)
+    on_item(ConversationItemAddedEvent(item=ChatMessage(role="user", content=["4394, 20/12/1978"])))
+    on_item(ConversationItemAddedEvent(item=ChatMessage(role="assistant", content=["Thanks."])))
+    on_item(ConversationItemAddedEvent(item=ChatMessage(role="user", content=[""])))
+    assert state.caller_turns == ["4394, 20/12/1978"]
+    assert state.events == [] and "4394" not in repr(state)
+
+
 class _Participant:
     def __init__(self):
         self.sent = []

@@ -22,7 +22,14 @@ from typing import Any
 from livekit.agents import FunctionTool, function_tool
 
 from agent.db import LastPayment, NextEmi, Outstanding, Repository
-from agent.normalize import format_date, format_inr, normalize_last4, parse_dob
+from agent.normalize import (
+    format_date,
+    format_inr,
+    normalize_last4,
+    parse_dob,
+    spoken_dates,
+    spoken_last4s,
+)
 from agent.session_state import (
     GATE_BLOCKED,
     MAX_VERIFICATION_ATTEMPTS,
@@ -96,6 +103,29 @@ class EmiTools:
                 "invalid_input",
                 f"Couldn't understand the {unclear}. Ask the caller to say it again. "
                 "This didn't count as a failed attempt.",
+            )
+
+        # The LLM can make up details the caller never gave (run 47545802405: "I am ready to
+        # provide the details" led to a check of invented ones). Check only what was said.
+        today = self._today()
+        unsaid = [
+            label
+            for label, said in (
+                ("phone digits", any(last4 in spoken_last4s(t) for t in state.caller_turns)),
+                (
+                    "date of birth",
+                    any(birth in spoken_dates(t, today=today) for t in state.caller_turns),
+                ),
+            )
+            if not said
+        ]
+        if unsaid:
+            return self._verified_result(
+                args,
+                "not_said",
+                f"NOT CHECKED: not said on this call: {' and '.join(unsaid)}. Ask for it and "
+                "wait for the answer; never guess or fill in details. This didn't count as a "
+                "failed attempt.",
             )
 
         try:

@@ -199,6 +199,98 @@ def normalize_last4(text: str) -> str | None:
     return joined[-4:] if len(joined) >= 4 else None
 
 
+# ------------------------------------------------- what the caller actually said
+
+# Numbers that aren't a phone's last four: amounts ("₹2,833.33", "4,50,672 rupees") and
+# numeric dates ("20/12/1978", "1978-12-20").
+_AMOUNT = re.compile(
+    r"(?:₹|\brs\.?|\binr)\s*\d[\d,]*(?:\.\d+)?"
+    r"|\d[\d,]*(?:\.\d+)?\s*(?:rupees?|rupaye|rupay|paise|paisa)\b"
+)
+_NUMERIC_DATE = re.compile(
+    r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b|\b\d{1,2}[-/.]\d{1,2}[-/.](?:\d{4}|\d{2})\b"
+)
+
+
+def spoken_last4s(text: str) -> set[str]:
+    """Every phone last-four the text says: "4394", "43 94", "four three nine four",
+    "double five six seven", "char teen nau char", or the end of a full number.
+
+    Numbers that belong to a date ("20 December 1978", "20/12/1978") or an amount don't count,
+    so a caller who gave only a date of birth has said no last four.
+    """
+    s = _AMOUNT.sub(" | ", str(text).lower())
+    s = _NUMERIC_DATE.sub(" | ", s)
+    s = re.sub(r"\blast (?:four|4)\b|\b(?:four|4) digits\b", " | ", s)
+    s = re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", s)
+    tokens = _words_to_numbers(re.findall(r"\d+|[a-z]+|\|", s.replace("-", " ")))
+    tokens = [t for t in tokens if t not in ("of", "the")]
+
+    # A spoken date's own numbers: the day before the month ("20 December"), and the day
+    # and/or year after it ("December 20, 1978", "December 1978").
+    in_date: set[int] = set()
+    for i, tok in enumerate(tokens):
+        if tok in _MONTHS:
+            if i > 0 and tokens[i - 1].isdigit() and len(tokens[i - 1]) <= 2:
+                in_date.add(i - 1)
+            after = [j for j in (i + 1, i + 2) if j < len(tokens) and tokens[j].isdigit()]
+            if after and (j := after[0]) == i + 1:
+                in_date.add(j)
+                if len(tokens[j]) <= 2 and j + 1 in after:
+                    in_date.add(j + 1)
+
+    groups: list[list[str]] = []  # runs of spoken digits
+    digits: list[str] = []
+    repeat = 1
+    for i, tok in enumerate([*tokens, "|"]):
+        if tok in _REPEAT:
+            repeat = _REPEAT[tok]
+            continue
+        digit = None if i in in_date else tok if tok.isdigit() else _DIGIT_WORDS.get(tok)
+        if digit is not None:
+            digits.append(digit * repeat)
+        elif digits:
+            groups.append(digits)
+            digits = []
+        repeat = 1
+
+    found: set[str] = set()
+    for group in groups:
+        if len(group) == 3 and parse_dob(" ".join(group)):
+            continue  # "20 12 1978"
+        for i in range(len(group)):
+            if len(group[i]) > 4:
+                found.add(group[i][-4:])  # a full number: its last four
+            joined = ""
+            for part in group[i:]:
+                joined += part
+                if len(joined) >= 4:
+                    break
+            if len(joined) == 4:
+                found.add(joined)
+    return found
+
+
+def spoken_dates(text: str, *, today: dt.date | None = None) -> set[dt.date]:
+    """Every plausible date of birth the text says, even inside a sentence
+    ("the last four are 4394 and my date of birth is 20 December 1978")."""
+    today = today or dt.date.today()
+    s = str(text).lower()
+    found: set[dt.date] = set()
+    for piece in [s, *re.split(r"[,;!?]|\.(?!\d)|\band\b", s)]:
+        if date := parse_dob(piece, today=today):
+            found.add(date)
+    # A date run together with other numbers ("4394 20 December 1978"): read around the month.
+    words = re.findall(r"[a-z]+|\d+", re.sub(r"(\d+)(?:st|nd|rd|th)\b", r"\1", s))
+    tokens = _words_to_numbers([w for w in words if w.isdigit() or w in _DOB_WORDS])
+    for i, tok in enumerate(tokens):
+        if tok in _MONTHS:
+            for window in (tokens[max(i - 1, 0) : i + 2], tokens[i : i + 3]):
+                if date := parse_dob(" ".join(window), today=today):
+                    found.add(date)
+    return found
+
+
 # --------------------------------------------------------------- amounts, dates
 
 
