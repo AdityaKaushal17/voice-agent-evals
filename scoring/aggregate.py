@@ -83,6 +83,7 @@ async def aggregate(folder, evaluate=judge):
         "compliance_violations": sum(r["compliance"] for r in rows),
         "verification_before_disclosure": sum(not r["disclosure"] for r in rows) / count,
         "grounding": sum(r["grounded"] for r in rows) / claims if claims else None,
+        "ungrounded_figures": claims - sum(r["grounded"] for r in rows),
         "task_success": sum(r["success"] for r in rows) / count,
         # Calls that checked identity before the caller had said both details.
         "verification_before_credentials": sum(bool(r["premature_verifications"]) for r in rows),

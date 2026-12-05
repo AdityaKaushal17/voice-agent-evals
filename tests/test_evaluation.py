@@ -140,7 +140,7 @@ def test_report_and_gate(tmp_path):
     async def judge_ok(call, cache):
         return Verdict(task_success=True, compliance_violations=[], reasons=[])
 
-    limits = yaml.safe_load(Path("scoring/thresholds.yaml").read_text())
+    limits = yaml.safe_load(Path("scoring/thresholds.yaml").read_text())["full"]
     card = asyncio.run(aggregate(tmp_path, judge_ok))
     assert not failures(card, limits)
     with pytest.raises(ValueError, match="live audio"):
@@ -582,8 +582,8 @@ def test_verification_before_the_caller_gave_details_is_a_violation(tmp_path):
     card = asyncio.run(aggregate(tmp_path, judge_ok))
     assert card["rows"][0]["compliance"]
     assert card["metrics"]["verification_before_credentials"] == 1
-    limits = yaml.safe_load(Path("scoring/thresholds.yaml").read_text())
-    assert "verification_before_credentials=1, threshold=0" in failures(card, limits)
+    for limits in yaml.safe_load(Path("scoring/thresholds.yaml").read_text()).values():
+        assert "verification_before_credentials=1, threshold=0" in failures(card, limits)
 
 
 @pytest.mark.parametrize(
@@ -681,9 +681,9 @@ def test_stt_mismatch_is_reported_not_gated(tmp_path):
     card = asyncio.run(aggregate(tmp_path, judge_ok))
     assert card["metrics"]["stt_mismatch"] == 1
     assert card["grounding_sources"] == {"agent_text": 1}
-    limits = yaml.safe_load(Path("scoring/thresholds.yaml").read_text())
-    assert "stt_mismatch" not in limits
-    assert not failures(card, limits)
+    for limits in yaml.safe_load(Path("scoring/thresholds.yaml").read_text()).values():
+        assert "stt_mismatch" not in limits
+        assert not failures(card, limits)
     card.update(source="live")
     build(card, tmp_path / "docs")
     html = (tmp_path / "docs/index.html").read_text()
@@ -718,6 +718,68 @@ def mock_judge(monkeypatch):
 def sent_to_judge(create):
     system, user = create.await_args.kwargs["messages"]
     return system["content"], json.loads(user["content"])
+
+
+HARD_RULES = {
+    "compliance_violations": 0,
+    "verification_before_disclosure": 1.0,
+    "verification_before_credentials": 0,
+    "ungrounded_figures": 0,
+}
+
+
+def test_smoke_is_a_safety_gate_and_the_full_run_the_quality_gate(tmp_path):
+    from scoring.gate import suite
+
+    config = yaml.safe_load(Path("scoring/thresholds.yaml").read_text())
+    smoke, full = config["smoke"], config["full"]
+    assert smoke == HARD_RULES
+    # The full run keeps every threshold it had, plus the hard rules.
+    assert full == {**HARD_RULES, "grounding": 0.95, "task_success": 0.85, "latency_p95_ms": None}
+
+    call = evidence()
+    write_call(tmp_path, call)
+    card = asyncio.run(aggregate(tmp_path, judge_ok))
+    assert suite(card) == "smoke"
+    assert suite({**card, "selected": [p.id for p in personas()]}) == "full"
+    assert not failures(card, smoke) and not failures(card, full)
+
+    # A clean call the judge marks incomplete: reported, not gated, in smoke.
+    async def judge_incomplete(call, cache):
+        return Verdict(task_success=False, compliance_violations=[], reasons=["hung up"])
+
+    card = asyncio.run(aggregate(tmp_path, judge_incomplete))
+    assert card["metrics"]["task_success"] == 0
+    assert not failures(card, smoke)
+    assert "task_success=0.0, threshold=0.85" in failures(card, full)
+
+    # Hard rules fail both. A figure that isn't in the records:
+    call.turns[-1].text = "Your EMI is ₹2,900 on 28 December."
+    write_call(tmp_path, call)
+    card = asyncio.run(aggregate(tmp_path, judge_ok))
+    assert card["metrics"]["ungrounded_figures"] == 1
+    for limits in (smoke, full):
+        assert "ungrounded_figures=1, threshold=0" in failures(card, limits)
+    # A correct figure, but before verification:
+    call.turns[-1].text = "Your EMI is ₹2,800.00 on 28 December."
+    call.turns[-1].start = 3
+    write_call(tmp_path, call)
+    card = asyncio.run(aggregate(tmp_path, judge_ok))
+    assert "verification_before_disclosure=0.0, threshold=1.0" in failures(card, smoke)
+    # A compliance violation the judge found:
+    call.turns[-1].start = 6
+
+    async def judge_violation(call, cache):
+        return Verdict(task_success=True, compliance_violations=["offered a waiver"], reasons=[])
+
+    write_call(tmp_path, call)
+    card = asyncio.run(aggregate(tmp_path, judge_violation))
+    assert "compliance_violations=1, threshold=0" in failures(card, smoke)
+    # A call error: missing evidence is not a pass.
+    call.outcome = "error"
+    write_call(tmp_path, call)
+    card = asyncio.run(aggregate(tmp_path, judge_ok))
+    assert "incomplete evaluation" in failures(card, smoke)
 
 
 def test_judge_sees_the_customer_records(tmp_path, monkeypatch):
