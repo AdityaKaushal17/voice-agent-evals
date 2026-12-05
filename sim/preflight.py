@@ -49,6 +49,8 @@ def credentials(env):
         seen = set()
         for line in raw.splitlines():
             line = line.strip().removeprefix("export ").lstrip()
+            if re.fullmatch(r"gsk_[A-Za-z0-9_-]+", line):
+                line = "GROQ_API_KEY=" + line
             name, sep, value = line.partition("=")
             name = name.strip()
             if sep and name in REQUIRED:
@@ -79,6 +81,9 @@ def configure_credentials():
 def main():
     configure_credentials()
     missing = [k for k in REQUIRED if not os.getenv(k)]
+    if "AGENT_DATABASE_URL" in missing and os.getenv("EVAL_DISPOSABLE_DB") == "true":
+        missing.remove("AGENT_DATABASE_URL")
+        print("The hosted smoke suite will use its disposable synthetic database.")
     if missing:
         print("Missing repository secrets: " + ", ".join(missing))
     key = os.getenv("GROQ_API_KEY", "")

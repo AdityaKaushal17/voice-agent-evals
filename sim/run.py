@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import math
+import os
 import re
 import time
 from datetime import UTC, datetime
@@ -32,6 +33,7 @@ async def run(args):
             "created_at": datetime.now(UTC).isoformat(),
             "selected": [p.id for p in selected],
             "source": "live",
+            "database": os.getenv("EVAL_DATABASE_SOURCE", "configured synthetic database"),
         },
     )
     semaphore = asyncio.Semaphore(args.concurrency)

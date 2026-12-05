@@ -35,3 +35,9 @@ def test_named_agent_file_and_separate_override():
 def test_single_key_pasted_from_editor():
     assert credentials({"GROQ_API_KEY": "gsk_sample\r\n"})["GROQ_API_KEY"] == "gsk_sample"
     assert credentials({"GROQ_API_KEY": "GROQ_API_KEY=gsk_sample"})["GROQ_API_KEY"] == "gsk_sample"
+
+
+def test_raw_groq_key_followed_by_named_settings():
+    result = credentials({"GROQ_API_KEY": "gsk_test\nLIVEKIT_URL=wss://example.invalid"})
+    assert result["GROQ_API_KEY"] == "gsk_test"
+    assert result["LIVEKIT_URL"] == "wss://example.invalid"

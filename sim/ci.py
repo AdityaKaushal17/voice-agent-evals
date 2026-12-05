@@ -1,7 +1,9 @@
 """Run the worker from the revision under test with a unique dispatch name."""
 
 import argparse
+import datetime as dt
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,26 @@ def main():
     parser.add_argument("suite", choices=("smoke", "all"))
     parser.add_argument("run_id")
     args = parser.parse_args()
+    if (
+        not os.getenv("AGENT_DATABASE_URL")
+        and args.suite == "smoke"
+        and os.getenv("GITHUB_ACTIONS") == "true"
+        and os.getenv("EVAL_DISPOSABLE_DB") == "true"
+    ):
+        from db.seed import apply, generate
+
+        password = secrets.token_urlsafe(30)
+        # This fixed loopback DSN exclusively targets the ephemeral Actions service.
+        apply(
+            "postgresql://postgres:postgres@127.0.0.1:5432/postgres",
+            generate(dt.date.today()),
+            password,
+        )
+        os.environ["AGENT_DATABASE_URL"] = (
+            f"postgresql://agent_ro:{password}@127.0.0.1:5432/postgres"
+        )
+        os.environ["EVAL_DATABASE_SOURCE"] = "disposable synthetic Postgres"
+        print("Seeded 40 synthetic customers for this smoke run.", flush=True)
     missing = [key for key in REQUIRED if not os.getenv(key)]
     if missing:
         raise SystemExit("Missing configuration: " + ", ".join(missing))

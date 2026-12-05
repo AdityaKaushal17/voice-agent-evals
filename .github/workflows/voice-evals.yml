@@ -31,6 +31,7 @@ jobs:
       LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
       LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      EVAL_DISPOSABLE_DB: ${{ github.event_name == 'pull_request' || inputs.suite == 'smoke' }}
       AGENT_DATABASE_URL: ${{ secrets.AGENT_DATABASE_URL }}
       SIM_LLM_MODEL: ${{ vars.SIM_LLM_MODEL }}
       JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
@@ -45,11 +46,20 @@ jobs:
     if: needs.config.outputs.available == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       LIVEKIT_URL: ${{ secrets.LIVEKIT_URL }}
       LIVEKIT_API_KEY: ${{ secrets.LIVEKIT_API_KEY }}
       LIVEKIT_API_SECRET: ${{ secrets.LIVEKIT_API_SECRET }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      EVAL_DISPOSABLE_DB: ${{ github.event_name == 'pull_request' || inputs.suite == 'smoke' }}
       AGENT_DATABASE_URL: ${{ secrets.AGENT_DATABASE_URL }}
       SIM_LLM_MODEL: ${{ needs.config.outputs.caller }}
       JUDGE_MODEL: ${{ needs.config.outputs.judge }}

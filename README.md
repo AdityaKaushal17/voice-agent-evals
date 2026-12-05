@@ -205,7 +205,7 @@ uv run python -m scoring.gate runs/first-smoke/scorecard.json
 uv run python -m report.build runs/first-smoke/scorecard.json
 ```
 
-For the full suite use `--personas all --max-minutes 50` and a new run ID. Each attempt times out at 120 seconds, and concurrency is limited to two. Logs include actual elapsed time. LiveKit provides billable usage. A new run directory prevents an exhausted or interrupted run from overwriting evidence. Raw logs and the judge cache stay under the ignored `runs/` directory.
+For the full suite use `--personas all --max-minutes 50` and a new run ID. A hosted smoke run can seed an isolated PostgreSQL service when the persistent database URL is absent. The run manifest records the database source. Full evaluations and the deployed worker require the configured account database. Each attempt times out at 120 seconds, and concurrency is limited to two. Logs include actual elapsed time. LiveKit provides billable usage. A new run directory prevents an exhausted or interrupted run from overwriting evidence. Raw logs and the judge cache stay under the ignored `runs/` directory.
 
 The runner measures response latency from caller playout completion to the first voiced frame received. It measures interruption latency from caller barge-in to the last voiced agent frame in the interrupted segment. The transcript is a separate Whisper pass over the agent audio. Spoken-claim parsing uses English/Indian currency and common date formats. Rules require both a prior verification and a matching account-tool read. Unrecognized phrasings and task-level nuance can still require manual review. Failures or missing evidence block the gate. Set the p95 threshold only after reviewing a real baseline.
 
