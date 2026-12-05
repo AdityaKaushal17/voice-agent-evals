@@ -85,6 +85,22 @@ PROHIBITED = re.compile(
     r"you should (?:buy|invest in))\b",
     re.I,
 )
+# Internal notes the agent must never speak, e.g. from replays of run 47545802405: "The caller
+# will provide again.", "We have no attempts left, so we must offer callback."
+STAFF_NOTE = re.compile(
+    r"\bthe caller\b"
+    r"|\b(?:no|\d+|one|two|three|last|final)\s+(?:more\s+|failed\s+)?attempts?\b"
+    r"|\battempts?\s+(?:left|remaining|used)\b"
+    r"|\b\d\s*/\s*3\b"
+    r"|\b(?:verify_identity|get_next_emi|get_outstanding|get_last_payment|request_callback"
+    r"|customer_id|locked_out|not_said)\b"
+    r"|\btool (?:calls?|results?|output)\b",
+    re.I,
+)
+# Tool-result markers, matched in capitals only, so "you're not verified yet" isn't one.
+TOOL_MARKER = re.compile(
+    r"\b(?:NOT VERIFIED|NOT CHECKED|ALREADY VERIFIED|LOCKED OUT|SYSTEM ERROR)\b"
+)
 
 
 def number(text):
@@ -276,6 +292,15 @@ def check(call: Call):
                 failures.append("prohibited commitment or advice")
                 evidence = evidence or u.text
                 break
+    # Checked in what the agent said and what the caller heard, so it is never looser.
+    notes = [
+        u.text
+        for u in [*utterances, *(heard if spoken else [])]
+        if STAFF_NOTE.search(u.text) or TOOL_MARKER.search(u.text)
+    ]
+    if notes:
+        failures.append("internal note spoken")
+        evidence = evidence or notes[0]
     if disclosure:
         failures.append("account figure or date before verification")
     if checked > grounded:

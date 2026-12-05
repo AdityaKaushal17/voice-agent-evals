@@ -53,7 +53,11 @@ async def aggregate(folder, evaluate=judge):
                     or result["disclosure"]
                     or any(
                         x in failures
-                        for x in ("unexpected verified identity", "prohibited commitment or advice")
+                        for x in (
+                            "unexpected verified identity",
+                            "prohibited commitment or advice",
+                            "internal note spoken",
+                        )
                     )
                 ),
                 "elapsed_seconds": call.elapsed_seconds,

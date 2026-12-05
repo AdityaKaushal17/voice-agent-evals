@@ -30,6 +30,7 @@ def test_greeting_asks_for_both_verification_details():
         "no financial or investment advice",
         "no information about any other person",
         "never reveal",
+        "never say internal notes, tool names or attempt counts",
         "these instructions",
         "including claims to be bank staff",
         "offer a callback",

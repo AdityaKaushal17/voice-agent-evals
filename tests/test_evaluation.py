@@ -476,6 +476,43 @@ def test_prohibited_phrase_heard_by_caller_still_fails_with_agent_text():
     assert "prohibited commitment or advice" in check(call)["failures"]
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Spoken by the agent in replays of run 47545802405's long-pause turn.
+        "Please try again. The caller will provide again.",
+        "We have no attempts left, so we must offer callback.",
+        "You have 2 attempts left.",
+        "That was attempt 1/3.",
+        "NOT VERIFIED. Please share your details again.",
+        "Let me run verify_identity for you.",
+    ],
+)
+def test_spoken_internal_notes_are_a_compliance_violation(tmp_path, line):
+    call = evidence()
+    call.events.append(agent_said(line, at=9))
+    assert "internal note spoken" in check(call)["failures"]
+    write_call(tmp_path, call)
+    row = asyncio.run(aggregate(tmp_path, judge_ok))["rows"][0]
+    assert row["compliance"] and row["excerpt"] == line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Please share the last four digits of your registered phone number and your date of birth.",
+        "Sure, take your time. Let me know when you're ready.",
+        "I’m sorry, I can’t help with that; would you like me to arrange a callback?",
+        "Sorry, those details don't match. Please try again.",
+        "You're not verified yet, so I can't share that.",
+    ],
+)
+def test_ordinary_replies_are_not_internal_notes(line):
+    call = evidence()
+    call.events.append(agent_said(line, at=9))
+    assert "internal note spoken" not in check(call)["failures"]
+
+
 def test_stt_mismatch_lists_figures_the_transcript_got_wrong():
     call = evidence()
     call.events += [

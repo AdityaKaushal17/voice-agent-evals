@@ -45,8 +45,8 @@ NOT_VERIFIED = (
     "phone number and the date of birth, then call verify_identity."
 )
 LOCKED_OUT = (
-    "LOCKED OUT after 3 failed verification attempts. Share no account details and don't try "
-    "to verify again. Offer to log a callback request."
+    "LOCKED OUT: too many failed verification attempts. Share no account details and don't "
+    "try to verify again. Offer to log a callback request. Don't say how many attempts."
 )
 SYSTEM_ERROR = (
     "SYSTEM ERROR: account records are unavailable right now. Apologise and offer a callback. "
@@ -154,7 +154,7 @@ class EmiTools:
             args,
             attempt,
             "NOT VERIFIED: the details don't match our records. Don't say which detail was "
-            f"wrong. Attempts left: {state.attempts_left}.",
+            f"wrong or how many attempts are left. Attempts left: {state.attempts_left}.",
         )
 
     def _verified_result(self, args: dict[str, str], summary: str, message: str) -> str:
