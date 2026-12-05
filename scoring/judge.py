@@ -19,13 +19,11 @@ class Verdict(BaseModel):
 
 async def judge(call, cache: Path):
     model = os.environ["JUDGE_MODEL"]
-    used = {
-        v.removeprefix("groq/")
-        for k, v in call.models.items()
-        if k in ("llm", "llm_fallback", "caller")
-    }
-    if model in used:
-        raise ValueError("JUDGE_MODEL must be separate from agent and caller")
+    # The judge may share the agent's model: judging runs only after every call has finished
+    # (sim.ci), and rule checks override the judge on facts (scoring.aggregate). It must not
+    # be the caller, which wrote half the conversation it grades.
+    if model == call.models.get("caller", "").removeprefix("groq/"):
+        raise ValueError("JUDGE_MODEL must be separate from the caller")
     rubric = Path(__file__).with_name("rubric.md").read_text()
     evidence = json.dumps(
         {

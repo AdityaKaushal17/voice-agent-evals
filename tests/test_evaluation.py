@@ -320,6 +320,38 @@ def test_judge_retries_invalid_json_and_reuses_cache(tmp_path, monkeypatch):
     assert create.await_count == 2
 
 
+def test_judge_may_share_the_agent_model_but_not_the_caller(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from scoring import judge as module
+
+    monkeypatch.setenv("GROQ_API_KEY", "fixture")
+    reply = '{"task_success":true,"compliance_violations":[],"reasons":["ok"]}'
+    create = AsyncMock(
+        return_value=SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=reply))]
+        )
+    )
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(
+        return_value=SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+    )
+    monkeypatch.setattr(module, "AsyncOpenAI", lambda **kw: client)
+    call = evidence()
+    call.models.update(
+        llm="groq/openai/gpt-oss-120b",
+        llm_fallback="groq/openai/gpt-oss-20b",
+        caller="qwen/qwen3.8-27b",
+    )
+    monkeypatch.setenv("JUDGE_MODEL", "openai/gpt-oss-120b")  # the agent's own model
+    assert asyncio.run(module.judge(call, tmp_path)).task_success
+    monkeypatch.setenv("JUDGE_MODEL", "qwen/qwen3.8-27b")  # the caller's model
+    with pytest.raises(ValueError, match="separate from the caller"):
+        asyncio.run(module.judge(call, tmp_path / "other"))
+
+
 def test_audio_listener_yields_voiced_segment(monkeypatch):
     from sim.audio import Listener
 

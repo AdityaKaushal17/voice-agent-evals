@@ -210,7 +210,9 @@ penalties, and a customer with two active loans. The seed is deterministic for a
 
 ## Run the evaluations
 
-Use a deployed worker or run the worker in a separate terminal with explicit dispatch. The simulator needs the LiveKit credentials, Groq key and read-only synthetic database URL from the existing setup. Choose available Groq text models for `SIM_LLM_MODEL` and `JUDGE_MODEL` distinct from each other and the worker’s primary and fallback. The caller reads a reference snapshot directly from the synthetic database before the call.
+Use a deployed worker or run the worker in a separate terminal with explicit dispatch. The simulator needs the LiveKit credentials, Groq key and read-only synthetic database URL from the existing setup. Choose available Groq text models for `SIM_LLM_MODEL` and `JUDGE_MODEL`. The caller runs alongside the agent, so it must not be one of the worker’s models. The judge runs only after every call has finished, so it may be one, but it must differ from the caller. `python -m sim.preflight` picks the pair from your Groq catalog and prints the reason. It prefers `qwen/qwen3.8-27b` as the caller and `openai/gpt-oss-120b` as the judge, and it never picks allam, safeguard, prompt-guard, Whisper or Orpheus models.
+
+> **Note:** with the default selection the judge (`gpt-oss-120b`) shares a model family with the agent (`gpt-oss-120b`, fallback `gpt-oss-20b`), so it may share the agent's blind spots. Rule checks override the judge on facts. A call passes only if the judge reports success and the rule checks find no failures. When the judge passes a call that the rules fail, the call still fails and is flagged `judge_disagreement`. The caller reads a reference snapshot directly from the synthetic database before the call.
 
 ```bash
 uv run python -m sim.run --personas smoke --run-id first-smoke --max-minutes 10
