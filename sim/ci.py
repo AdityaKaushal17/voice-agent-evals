@@ -10,6 +10,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from sim.preflight import configure_credentials
+
 REQUIRED = (
     "LIVEKIT_URL",
     "LIVEKIT_API_KEY",
@@ -23,6 +25,7 @@ REQUIRED = (
 
 def main():
     load_dotenv()
+    configure_credentials()
     parser = argparse.ArgumentParser()
     parser.add_argument("suite", choices=("smoke", "all"))
     parser.add_argument("run_id")

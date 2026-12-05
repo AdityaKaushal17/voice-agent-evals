@@ -30,7 +30,54 @@ def choose_models(catalog, caller_override="", judge_override=""):
     raise ValueError("No distinct caller and judge models matched the Groq catalog and overrides.")
 
 
+def clean_value(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+        value = value[1:-1]
+    return value
+
+
+def credentials(env):
+    """Accept separate secrets or the five named entries from an agent dotenv file.
+
+    Parse as data. Only allowlisted names are used, and explicit secrets take precedence.
+    """
+    result = {name: clean_value(env.get(name, "")) for name in REQUIRED}
+    raw = result["GROQ_API_KEY"]
+    if re.match(r"(?:export +)?[A-Z_][A-Z_0-9]*\s*=", raw) or "\n" in raw:
+        result["GROQ_API_KEY"] = ""
+        seen = set()
+        for line in raw.splitlines():
+            line = line.strip().removeprefix("export ").lstrip()
+            name, sep, value = line.partition("=")
+            name = name.strip()
+            if sep and name in REQUIRED:
+                if name in seen:
+                    raise ValueError("Duplicate name in agent configuration")
+                seen.add(name)
+                if not result[name]:
+                    result[name] = clean_value(value)
+    return result
+
+
+def configure_credentials():
+    try:
+        values = credentials(os.environ)
+    except ValueError:
+        raise SystemExit("The agent configuration contains duplicate names.") from None
+    for name, value in values.items():
+        if value and (not value.isprintable() or any(c.isspace() for c in value)):
+            raise SystemExit(f"{name} must contain a single value.")
+        if value and os.getenv("GITHUB_ACTIONS") == "true":
+            # The platform masks the original secret; also mask individual values from a bundle.
+            print("::add-mask::" + value.replace("%", "%25"), flush=True)
+        os.environ[name] = value
+    if values["GROQ_API_KEY"] and not re.fullmatch(r"gsk_[A-Za-z0-9_-]+", values["GROQ_API_KEY"]):
+        raise SystemExit("GROQ_API_KEY does not have the expected Groq key format.")
+
+
 def main():
+    configure_credentials()
     missing = [k for k in REQUIRED if not os.getenv(k)]
     if missing:
         print("Missing repository secrets: " + ", ".join(missing))
