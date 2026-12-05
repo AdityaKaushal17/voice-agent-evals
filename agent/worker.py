@@ -67,6 +67,15 @@ class Settings:
     tts_provider: str = "livekit"
     tts_model: str = TTS_DEFAULTS["livekit"][0]
     tts_voice: str = ""
+    # Turn taking, in seconds. Why these values: docs/latency-notes.md.
+    # Wait after the caller stops when the turn detector thinks they are done.
+    min_endpointing_delay: float = 0.3
+    # Ceiling when it thinks they are mid-sentence. LiveKit's default here is 2.5.
+    max_endpointing_delay: float = 1.5
+    # Silence before VAD calls end of speech.
+    vad_min_silence: float = 0.25
+    # None keeps the detector's calibrated per-language default.
+    eot_unlikely_threshold: float | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -80,6 +89,18 @@ class Settings:
                 f"AGENT_TTS_PROVIDER must be one of {sorted(TTS_DEFAULTS)}, got {provider!r}"
             )
         default_model, default_voice = TTS_DEFAULTS[provider]
+        min_delay = _env_float(
+            env, "AGENT_MIN_ENDPOINTING_DELAY", cls.min_endpointing_delay, low=0.0, high=5.0
+        )
+        max_delay = _env_float(
+            env, "AGENT_MAX_ENDPOINTING_DELAY", cls.max_endpointing_delay, low=0.0, high=10.0
+        )
+        if max_delay < min_delay:
+            raise RuntimeError(
+                f"AGENT_MAX_ENDPOINTING_DELAY ({max_delay}) is below "
+                f"AGENT_MIN_ENDPOINTING_DELAY ({min_delay})"
+            )
+        threshold = _env_float(env, "AGENT_EOT_UNLIKELY_THRESHOLD", None, low=0.0, high=1.0)
         return cls(
             database_url=url,
             llm_model=env.get("AGENT_LLM_MODEL") or cls.llm_model,
@@ -89,6 +110,12 @@ class Settings:
             tts_provider=provider,
             tts_model=env.get("AGENT_TTS_MODEL") or default_model,
             tts_voice=env.get("AGENT_TTS_VOICE") or default_voice,
+            min_endpointing_delay=min_delay,
+            max_endpointing_delay=max_delay,
+            vad_min_silence=_env_float(
+                env, "AGENT_VAD_MIN_SILENCE", cls.vad_min_silence, low=0.05, high=2.0
+            ),
+            eot_unlikely_threshold=threshold,
         )
 
     def models(self) -> dict[str, str]:
@@ -102,6 +129,49 @@ class Settings:
         if self.llm_fallback_model:
             models["llm_fallback"] = f"groq/{self.llm_fallback_model}"
         return models
+
+
+def _env_float(
+    env: Mapping[str, str], name: str, default: float | None, *, low: float, high: float
+) -> float | None:
+    """An optional number from env; unset or blank gives the default, bad values fail loudly."""
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number, got {raw!r}") from None
+    if not low <= value <= high:  # also rejects nan
+        raise RuntimeError(f"{name} must be between {low} and {high}, got {raw!r}")
+    return value
+
+
+def build_vad(settings: Settings) -> inference.VAD:
+    return inference.VAD(model="silero", min_silence_duration=settings.vad_min_silence)
+
+
+def build_turn_handling(settings: Settings) -> TurnHandlingOptions:
+    detector = (
+        inference.TurnDetector()
+        if settings.eot_unlikely_threshold is None
+        else inference.TurnDetector(unlikely_threshold=settings.eot_unlikely_threshold)
+    )
+    return TurnHandlingOptions(
+        # Cloud model on LiveKit Cloud and in dev/console (free there, falls back to the
+        # local mini model); the local mini model in self-hosted `start`.
+        turn_detection=detector,
+        # The session waits min_delay after speech when the detector predicts end of turn,
+        # max_delay when it predicts the caller is mid-sentence.
+        endpointing={
+            "min_delay": settings.min_endpointing_delay,
+            "max_delay": settings.max_endpointing_delay,
+        },
+        interruption={"enabled": True},  # barge-in: caller speech stops the agent
+        # Off to save Groq's free per-minute token budget: preemptive replies get
+        # regenerated whenever the caller keeps talking.
+        preemptive_generation={"enabled": False},
+    )
 
 
 def build_llm(settings: Settings) -> llm.LLM:
@@ -228,16 +298,8 @@ async def entrypoint(ctx: JobContext) -> None:
         stt=groq.STT(model=settings.stt_model, language=settings.stt_language),
         llm=build_llm(settings),
         tts=build_tts(settings),
-        vad=inference.VAD(model="silero"),
-        turn_handling=TurnHandlingOptions(
-            # Cloud model on LiveKit Cloud and in dev/console (free there, falls back to the
-            # local mini model); the local mini model in self-hosted `start`.
-            turn_detection=inference.TurnDetector(),
-            interruption={"enabled": True},  # barge-in: caller speech stops the agent
-            # Off to save Groq's free per-minute token budget: preemptive replies get
-            # regenerated whenever the caller keeps talking.
-            preemptive_generation={"enabled": False},
-        ),
+        vad=build_vad(settings),
+        turn_handling=build_turn_handling(settings),
         # speak_amounts voices "₹2,833.33" as rupees and paise; transcripts keep the exact text.
         tts_text_transforms=["filter_markdown", "filter_emoji", speak_amounts],
         use_tts_aligned_transcript=False,

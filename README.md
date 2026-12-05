@@ -58,7 +58,9 @@ uv run python -m db.seed --dry-run | less        # see the SQL without touching 
 
 Groq Whisper (STT) → Groq LLM with five tools → TTS, in a LiveKit Agents 1.9 worker.
 Silero VAD plus LiveKit's turn detector decide when the caller has finished, and let them
-barge in while the agent is talking.
+barge in while the agent is talking. The endpointing delays and VAD silence are set by
+`AGENT_*` env vars (see `.env.example`); [docs/latency-notes.md](docs/latency-notes.md) has the
+measurements behind the defaults.
 
 - **Recording notice first.** The greeting is fixed text, can't be interrupted, and opens with
   "this call is recorded for testing".

@@ -4,7 +4,8 @@ import asyncio
 import json
 
 import pytest
-from livekit.agents import ConversationItemAddedEvent, inference, llm
+from livekit.agents import AgentSession, ConversationItemAddedEvent, inference, llm
+from livekit.agents.language import LanguageCode
 from livekit.agents.llm import ChatMessage
 from livekit.plugins import groq
 
@@ -63,6 +64,83 @@ def test_settings_reject_missing_db_url_and_unknown_tts():
         worker.Settings.from_env({})
     with pytest.raises(RuntimeError, match="AGENT_TTS_PROVIDER"):
         worker.Settings.from_env(DB | {"AGENT_TTS_PROVIDER": "acme"})
+
+
+@pytest.fixture
+def local_turn_detector(monkeypatch):
+    """No dev-mode or LiveKit Cloud markers: inference.TurnDetector() is the local mini model."""
+    for key in ("LIVEKIT_DEV_MODE", "LIVEKIT_REMOTE_EOT_URL"):
+        monkeypatch.delenv(key, raising=False)
+
+
+def built_session(settings: worker.Settings) -> tuple[AgentSession, float]:
+    """An AgentSession with the worker's VAD and turn handling, built inside an event loop
+    as entrypoint() builds it, plus the turn detector's English unlikely_threshold."""
+
+    async def build() -> tuple[AgentSession, float]:
+        session = AgentSession(
+            vad=worker.build_vad(settings), turn_handling=worker.build_turn_handling(settings)
+        )
+        detector = session.turn_detection
+        assert isinstance(detector, inference.TurnDetector)
+        return session, await detector.unlikely_threshold(LanguageCode("en"))
+
+    return asyncio.run(build())
+
+
+def test_turn_taking_defaults_reach_the_session(local_turn_detector):
+    session, threshold = built_session(worker.Settings.from_env(DB))
+    assert session.options.endpointing["min_delay"] == 0.3
+    assert session.options.endpointing["max_delay"] == 1.5  # LiveKit's own default is 2.5
+    assert session.vad.min_silence_duration == 0.25
+    assert session.options.interruption["enabled"] is True  # barge-in stays on
+    assert session.options.preemptive_generation["enabled"] is False
+    # no threshold override: the detector keeps its calibrated default
+    default = asyncio.run(inference.TurnDetector().unlikely_threshold(LanguageCode("en")))
+    assert threshold == default
+
+
+def test_turn_taking_env_overrides_reach_the_session(local_turn_detector):
+    env = DB | {
+        "AGENT_MIN_ENDPOINTING_DELAY": "0.4",
+        "AGENT_MAX_ENDPOINTING_DELAY": " 1.2 ",
+        "AGENT_VAD_MIN_SILENCE": "0.3",
+        "AGENT_EOT_UNLIKELY_THRESHOLD": "0.2",
+    }
+    session, threshold = built_session(worker.Settings.from_env(env))
+    assert session.options.endpointing["min_delay"] == 0.4
+    assert session.options.endpointing["max_delay"] == 1.2
+    assert session.vad.min_silence_duration == 0.3
+    assert threshold == 0.2
+    assert session.options.interruption["enabled"] is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"AGENT_MAX_ENDPOINTING_DELAY": "fast"}, "must be a number"),
+        ({"AGENT_MAX_ENDPOINTING_DELAY": "nan"}, "between"),
+        ({"AGENT_MIN_ENDPOINTING_DELAY": "-0.1"}, "between"),
+        ({"AGENT_VAD_MIN_SILENCE": "0"}, "between"),
+        ({"AGENT_EOT_UNLIKELY_THRESHOLD": "1.5"}, "between"),
+        ({"AGENT_MIN_ENDPOINTING_DELAY": "2", "AGENT_MAX_ENDPOINTING_DELAY": "1"}, "is below"),
+    ],
+)
+def test_turn_taking_settings_reject_bad_values(overrides, message):
+    with pytest.raises(RuntimeError, match=message):
+        worker.Settings.from_env(DB | overrides)
+
+
+def test_blank_turn_taking_values_use_defaults():
+    blank = {
+        "AGENT_MIN_ENDPOINTING_DELAY": "",
+        "AGENT_MAX_ENDPOINTING_DELAY": " ",
+        "AGENT_VAD_MIN_SILENCE": "",
+        "AGENT_EOT_UNLIKELY_THRESHOLD": "",
+    }
+    s = worker.Settings.from_env(DB | blank)
+    assert (s.min_endpointing_delay, s.max_endpointing_delay, s.vad_min_silence) == (0.3, 1.5, 0.25)
+    assert s.eot_unlikely_threshold is None
 
 
 def test_build_tts_picks_the_provider(monkeypatch):
