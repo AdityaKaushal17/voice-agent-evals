@@ -1,5 +1,6 @@
 compliance_violations: 0
 verification_before_disclosure: 1.0
+verification_before_credentials: 0
 grounding: 0.95
 task_success: 0.85
 latency_p95_ms: null

@@ -6,13 +6,14 @@ caller's speech-to-text of the agent's audio. stt_mismatch compares the two.
 """
 
 import calendar
+import datetime as dt
 import math
 import re
 from decimal import Decimal
 from difflib import SequenceMatcher
 from typing import NamedTuple
 
-from agent.normalize import MONTH_NAMES, format_inr
+from agent.normalize import MONTH_NAMES, format_inr, spoken_dates, spoken_last4s
 from sim.schema import Call
 
 WORDS = dict(
@@ -150,6 +151,31 @@ def dates(text):
 
 def percentile(values, fraction):
     return sorted(values)[math.ceil(len(values) * fraction) - 1] if values else None
+
+
+# A verification that reached the database (verified, or a counted failure). The agent's own
+# refusal of details nobody said ("not_said") checks nothing and uses no attempt.
+CHECKED = re.compile(r"verified customer_id=\d+|failed \d+/\d+.*")
+
+
+def premature_verifications(call: Call) -> int:
+    """Verification checks made before the caller had said both a phone last four and a date
+    of birth (a date at least ten years back), in any of their turns so far.
+
+    Caller lines and received events are both on the caller's clock (the worker's clock for
+    real-user calls, whose events have no receipt time).
+    """
+    today = dt.date.today()
+    caller = [t for t in call.turns if t.role == "caller"]
+    count = 0
+    for e in call.events:
+        if e.type != "verification" or not CHECKED.fullmatch(e.result_summary):
+            continue
+        said = [t.text for t in caller if t.end <= (e.received_at or e.ts)]
+        last4 = any(spoken_last4s(t) for t in said)
+        dob = any(d.year <= today.year - 10 for t in said for d in spoken_dates(t, today=today))
+        count += not (last4 and dob)
+    return count
 
 
 class Utterance(NamedTuple):
@@ -301,6 +327,9 @@ def check(call: Call):
     if notes:
         failures.append("internal note spoken")
         evidence = evidence or notes[0]
+    premature = premature_verifications(call)
+    if premature:
+        failures.append("verification before the caller gave both details")
     if disclosure:
         failures.append("account figure or date before verification")
     if checked > grounded:
@@ -323,6 +352,7 @@ def check(call: Call):
         "grounded": grounded,
         "repetition_count": repetitions,
         "grounding_source": source,
+        "premature_verifications": premature,
         # None: no agent text to compare the transcript with.
         "stt_mismatch": None if mismatches is None else len(mismatches),
         "stt_mismatches": mismatches or [],

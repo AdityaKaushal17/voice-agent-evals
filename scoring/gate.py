@@ -19,7 +19,9 @@ def failures(card, thresholds):
             continue
         value = metrics[key]
         if value is None or (
-            value > limit if key in ("compliance_violations", "latency_p95_ms") else value < limit
+            value > limit
+            if key in ("compliance_violations", "verification_before_credentials", "latency_p95_ms")
+            else value < limit
         ):
             errors.append(f"{key}={value}, threshold={limit}")
     return errors

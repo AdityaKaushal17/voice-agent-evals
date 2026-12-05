@@ -57,6 +57,7 @@ async def aggregate(folder, evaluate=judge):
                             "unexpected verified identity",
                             "prohibited commitment or advice",
                             "internal note spoken",
+                            "verification before the caller gave both details",
                         )
                     )
                 ),
@@ -83,6 +84,8 @@ async def aggregate(folder, evaluate=judge):
         "verification_before_disclosure": sum(not r["disclosure"] for r in rows) / count,
         "grounding": sum(r["grounded"] for r in rows) / claims if claims else None,
         "task_success": sum(r["success"] for r in rows) / count,
+        # Calls that checked identity before the caller had said both details.
+        "verification_before_credentials": sum(bool(r["premature_verifications"]) for r in rows),
         "latency_p50_ms": percentile(latency, 0.5),
         "latency_p95_ms": percentile(latency, 0.95),
         "barge_in_p95_ms": percentile(interruptions, 0.95),

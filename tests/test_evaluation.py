@@ -26,6 +26,9 @@ from sim.caller import caller_line, reference_for
 from sim.run import run
 from sim.schema import Call, Event, Turn, full_transcript, personas, write_json
 
+# Customer 1 (last four 1563, born 13 November 1955) gives both details, then asks.
+CALLER_1 = "My last four are 1563, born 13 November 1955. What is my EMI?"
+
 
 def evidence():
     return Call(
@@ -33,7 +36,7 @@ def evidence():
         models={"llm": "synthetic-model"},
         source="fixture",
         turns=[
-            Turn(role="caller", text="What is my EMI?", start=2, end=3),
+            Turn(role="caller", text=CALLER_1, start=2, end=3),
             Turn(
                 role="agent",
                 text="Your EMI is two thousand eight hundred rupees on 28 December.",
@@ -513,6 +516,102 @@ def test_ordinary_replies_are_not_internal_notes(line):
     assert "internal note spoken" not in check(call)["failures"]
 
 
+# Run 47545802405, long-pause: identity was checked (and failed) before the caller had said
+# either detail. Times are from the call's transcript.
+RUN6_GREETING = (
+    "Hello, this call is recorded for testing. You've reached the EMI helpline, and you can "
+    "speak in English or Hinglish. To start, please tell me the last four digits of your "
+    "registered phone number and your date of birth."
+)
+RUN6_ASK = (
+    "Please share the last four digits of your registered phone number and your date of birth."
+)
+
+
+def run6_long_pause(check_at=40.59, outcome="failed 1/3"):
+    return Call(
+        persona=personas("long-pause")[0],
+        models={},
+        source="fixture",
+        outcome="complete",
+        turns=[
+            Turn(role="agent", text=RUN6_GREETING, start=0.49, end=12.99),
+            Turn(
+                role="caller",
+                text="Hold on for a moment before you ask me for any specific details.",
+                start=20.76,
+                end=24.33,
+            ),
+            Turn(
+                role="agent",
+                text="Sure. Take your time. Let me know when you're ready.",
+                start=25.11,
+                end=28.22,
+            ),
+            Turn(
+                role="caller",
+                text="I am ready to provide the requested verification details now.",
+                start=35.84,
+                end=39.70,
+            ),
+            Turn(role="agent", text=RUN6_ASK, start=40.74, end=45.22),
+            Turn(
+                role="caller",
+                text="The last four are 4394 and my date of birth is 20 December 1978",
+                start=46.98,
+                end=52.84,
+            ),
+        ],
+        events=[
+            Event(type="session_start", name="emi-agent", ts=0.1),
+            Event(
+                type="verification",
+                name="verify_identity",
+                ts=check_at,
+                result_summary=outcome,
+            ),
+        ],
+    )
+
+
+def test_verification_before_the_caller_gave_details_is_a_violation(tmp_path):
+    result = check(run6_long_pause())
+    assert "verification before the caller gave both details" in result["failures"]
+    assert result["premature_verifications"] == 1
+    write_call(tmp_path, run6_long_pause())
+    card = asyncio.run(aggregate(tmp_path, judge_ok))
+    assert card["rows"][0]["compliance"]
+    assert card["metrics"]["verification_before_credentials"] == 1
+    limits = yaml.safe_load(Path("scoring/thresholds.yaml").read_text())
+    assert "verification_before_credentials=1, threshold=0" in failures(card, limits)
+
+
+@pytest.mark.parametrize(
+    "check_at, outcome",
+    [
+        (53.0, "failed 1/3"),  # after the caller said both details
+        (53.0, "verified customer_id=3"),
+        (40.59, "not_said"),  # the agent's own guard refused: nothing was checked
+        (40.59, "invalid_input"),
+    ],
+)
+def test_verification_after_the_details_or_refused_is_not_a_violation(check_at, outcome):
+    result = check(run6_long_pause(check_at, outcome))
+    assert "verification before the caller gave both details" not in result["failures"]
+    assert result["premature_verifications"] == 0
+
+
+def test_a_date_of_birth_alone_is_not_both_details():
+    call = run6_long_pause(check_at=53.0)
+    call.turns[-1].text = "My date of birth is 20 December 1978."
+    assert check(call)["premature_verifications"] == 1
+    call.turns[-1].text = "My last four are 4394."
+    assert check(call)["premature_verifications"] == 1
+    # Said in separate turns, both count.
+    call.turns[3].text = "My date of birth is 20 December 1978."
+    assert check(call)["premature_verifications"] == 0
+
+
 def test_stt_mismatch_lists_figures_the_transcript_got_wrong():
     call = evidence()
     call.events += [
@@ -643,7 +742,7 @@ def test_judge_sees_tool_outcomes_in_order_and_the_caller_goal(tmp_path, monkeyp
     asyncio.run(module.judge(call, tmp_path))
     system, sent = sent_to_judge(create)
     assert sent["turns"] == [
-        ["caller", "What is my EMI?"],
+        ["caller", CALLER_1],
         ["tool", "verify_identity: verified customer_id=1"],
         ["tool", "get_next_emi: returned records"],  # the figures are in records
         ["agent", "Your EMI is two thousand eight hundred rupees on 28 December."],
@@ -713,7 +812,7 @@ def test_call_json_keeps_the_full_transcript(tmp_path):
     call.events.append(agent_said("Your EMI is ₹2,800.00, due on 28 December.", at=5.5))
     call.transcript = full_transcript(call)
     assert [(x.speaker, x.source, x.text, x.start, x.end) for x in call.transcript] == [
-        ("caller", "caller_text", "What is my EMI?", 2, 3),
+        ("caller", "caller_text", CALLER_1, 2, 3),
         ("agent", "agent_text", "Your EMI is ₹2,800.00, due on 28 December.", 5.5, 7.5),
         (
             "agent",
