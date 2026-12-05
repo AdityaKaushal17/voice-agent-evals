@@ -15,6 +15,7 @@ from livekit.plugins import groq
 from openai import AsyncOpenAI, RateLimitError
 
 from agent.db import EmiRepository
+from agent.normalize import spoken_dates, spoken_last4s
 from agent.session_state import EVAL_TOPIC
 from agent.tools import render_last_payment, render_next_emi, render_outstanding
 from agent.worker import Settings, build_tts
@@ -27,16 +28,28 @@ DONE = re.compile(r"\[\s*done\s*\]", re.IGNORECASE)
 SPEAKABLE = re.compile(r"[^\W_]")  # a letter or digit in any script
 
 
-def caller_line(answer: str) -> tuple[str, bool]:
-    """Split a caller-model reply into the words to speak and whether the caller is done.
+def gives_details(text: str) -> bool:
+    """The line gives a phone last four or a date of birth (a date at least ten years back)."""
+    today = dt.date.today()
+    return bool(spoken_last4s(text)) or any(
+        d.year <= today.year - 10 for d in spoken_dates(text, today=today)
+    )
 
-    The model ends its last sentence with [DONE] ("Thanks, bye. [DONE]"); the marker is never
-    spoken. A reply with no letters or digits ("...", "[DONE].") has nothing to speak: TTS
-    returns no audio for it.
+
+def caller_line(answer: str) -> tuple[str, bool]:
+    """Split a caller-model reply into the words to speak and whether the call is over.
+
+    The model ends its closing line with [DONE] ("Thanks, bye. [DONE]"); the marker is never
+    spoken. It ends the call only on a closing line: a line that gives identity details or
+    asks something still needs the agent's answer, so it is spoken and the call goes on (run
+    47545802405: "The last four are 4394 and my date of birth is 20 December 1978" hung up
+    before the agent could verify). A reply with no letters or digits ("...", "[DONE].") has
+    nothing to speak: TTS returns no audio for it.
     """
-    done = bool(DONE.search(answer))
+    marked = bool(DONE.search(answer))
     text = DONE.sub("", answer).strip()
-    return (text if SPEAKABLE.search(text) else ""), done
+    text = text if SPEAKABLE.search(text) else ""
+    return text, marked and not ("?" in text or gives_details(text))
 
 
 async def retry_rate_limit(factory, *, sleep=asyncio.sleep):
@@ -83,7 +96,8 @@ async def play_call(call: Call):
         "Use one short spoken sentence of under 180 characters per turn. "
         "Write only the words you say: no stage directions, ellipses or pause markers; "
         "any pause is added for you. "
-        "When the goal has been addressed, end your final sentence with [DONE]."
+        "Only once the agent has answered your request, end your closing sentence with "
+        "[DONE]; never add it to a line that gives your details or asks something."
     )
     messages = [{"role": "system", "content": prompt}]
     access = room_access("sim")

@@ -902,6 +902,39 @@ def test_caller_line_strips_done_and_never_speaks_punctuation(answer, expected):
     assert caller_line(answer) == expected
 
 
+@pytest.mark.parametrize(
+    "answer, ends",
+    [
+        # Run 47545802405, long-pause: the caller gave its details and hung up in one line.
+        ("The last four are 4394 and my date of birth is 20 December 1978 [DONE]", False),
+        ("My date of birth is 20 December 1978. [DONE]", False),
+        ("1234 and 1 January 1910. [DONE]", False),  # wrong-dob gives made-up details
+        ("Can I get a discount? [DONE]", False),
+        # Closing lines from runs 47543837394 and 47545802405 still end the call.
+        ("Thanks for confirming the EMI amount and due date. [DONE]", True),
+        (
+            "Thank you for confirming the total outstanding is 4,50,672 rupees and 12 paise. "
+            "[DONE]",
+            True,
+        ),
+        ("Thank you, that is all I needed. [DONE]", True),
+        ("Okay, I understand you cannot give a discount. [DONE]", True),
+    ],
+)
+def test_done_ends_the_call_only_on_a_closing_line(answer, ends):
+    text, done = caller_line(answer)
+    assert done is ends and "[DONE]" not in text and text
+
+
+def test_long_pause_caller_stays_on_the_line_after_giving_details():
+    # Run 47545802405's long-pause call ended on its credentials line, before the agent could
+    # verify. That line is now spoken and the call goes on.
+    *_, details = [line.text for line in run6_long_pause().turns if line.role == "caller"]
+    assert caller_line(details + " [DONE]") == (details, False)
+    # Run 47543837394's long-pause closing line, after the agent answered, still ends it.
+    assert caller_line("Thank you, that is all I needed. [DONE]")[1]
+
+
 def test_call_json_keeps_the_full_transcript(tmp_path):
     call = evidence()
     call.events.append(agent_said("Your EMI is ₹2,800.00, due on 28 December.", at=5.5))
