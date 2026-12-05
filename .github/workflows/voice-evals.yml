@@ -2,6 +2,13 @@ name: Live voice evaluations
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Caller personas to run
+        type: choice
+        options: [smoke, all]
+        default: smoke
+        required: true
   schedule:
     - cron: "30 3 * * 0"
 permissions:
@@ -12,7 +19,7 @@ concurrency:
 jobs:
   config:
     if: >-
-      vars.ENABLE_LIVE_EVALS == 'true' &&
+      (github.event_name == 'workflow_dispatch' || vars.ENABLE_LIVE_EVALS == 'true') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
@@ -50,7 +57,7 @@ jobs:
       AGENT_DATABASE_URL: ${{ secrets.AGENT_DATABASE_URL }}
       SIM_LLM_MODEL: ${{ vars.SIM_LLM_MODEL }}
       JUDGE_MODEL: ${{ vars.JUDGE_MODEL }}
-      EVAL_SUITE: ${{ github.event_name == 'pull_request' && 'smoke' || 'all' }}
+      EVAL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.suite || (github.event_name == 'pull_request' && 'smoke' || 'all') }}
       PUBLIC_API_BASE: ${{ vars.PUBLIC_API_BASE }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -69,12 +76,12 @@ jobs:
             docs/
             runs/ci-*/scorecard.json
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: env.EVAL_SUITE == 'all' && github.ref == 'refs/heads/main'
         with:
           path: docs
   archive:
     needs: evaluate
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.suite == 'all')
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -100,7 +107,7 @@ jobs:
           fi
   publish:
     needs: archive
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.suite == 'all')
     permissions:
       pages: write
       id-token: write
