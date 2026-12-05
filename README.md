@@ -1,38 +1,48 @@
 # voice-agent-evals
 
-A live EMI-helpline voice agent, plus a red-team eval runner that calls it with 25
-adversarial caller personas over real-time audio, scores every call, and blocks CI
-if quality drops. Built and hosted entirely on free tiers.
+An EMI helpline answers questions about 40 synthetic loan customers. A second voice participant calls it, transcribes the audio it hears, and compares the conversation with the agent’s tool events and the customer’s Postgres records. The 25 scenarios cover routine requests, noisy or interrupted conversations, and account-policy boundaries.
 
-> **Status: Day 2.** The EMI agent is built and unit-tested, not deployed yet.
-> The simulator, scorer and report come on Days 3–4.
+**Release status:** the worker, evaluator, reporting pipeline and browser pilot are implemented. The first cloud deployment, phone dispatch, measured scorecard and external tester calls still need live verification.
 
-All customer data is **synthetic**. No real loan or account data is used anywhere.
+[![CI](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml)
 
-## Live status
+## Architecture
 
-[![ci](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml?query=branch%3Amain)
+```mermaid
+flowchart TD
+    Browser["Consenting tester"] --> API["FastAPI room token"]
+    API --> Room["LiveKit room"]
+    Caller["Synthetic caller"] <-->|audio| Room
+    Room <-->|audio| Worker["EMI worker"]
+    Worker --> Tools["Identity gate and account tools"]
+    Tools --> DB["Synthetic accounts in Postgres"]
+    Worker -->|eval.events| Caller
+    Caller --> Logs["Private call logs"]
+    Logs --> Score["Rules and Groq judge"]
+    Score --> Gate["CI quality gate"]
+    Score --> Report["Static scorecard"]
+```
 
-| Piece | Status |
+The worker uses independent STT, LLM and TTS stages. Both the simulator and the judge use separate text models. The browser API issues short-lived tokens restricted to one room and microphone input. Consented browser transcripts use a separate private database schema.
+
+## Latest measured scorecard
+
+<!-- scorecard:start -->
+
+Pending the first live evaluation. No measured latency, grounding rate or task-success rate is available.
+
+<!-- scorecard:end -->
+
+## Project layout
+
+| Path | Responsibility |
 |---|---|
-| CI: lint, unit tests, DB permission tests on a throwaway Postgres | badge above; runs on every push to `main` and every PR |
-| Database (Supabase free Postgres) | seeded with 40 synthetic customers; `agent_ro` verified read-only on 2026-11-28 (`make db-smoke`: 6/6 checks) |
-| Voice agent (LiveKit Cloud) | built and unit-tested; not deployed yet |
-| Phone number | not attached yet |
-| Browser call link | not live yet (Day 5) |
-| Eval scorecard (GitHub Pages) | not published yet (Day 4) |
-
-## Layout
-
-```
-agent/    EMI helpline agent: tools + verification gate, prompt, LiveKit worker
-sim/      caller personas + orchestrator (Day 3)
-scoring/  rule checks, LLM judge, CI gate (Day 4)
-report/   static scorecard -> docs/ (GitHub Pages, Day 4)
-api/      FastAPI service (Render free): /health
-db/       schema.sql, seed.py
-tests/    pytest
-```
+| `agent/`, `db/` | LiveKit worker, verification, EMI tools, synthetic seed, restricted database roles |
+| `sim/` | 25 personas, real-time caller, private browser recording/export, validated run logs |
+| `scoring/` | Grounding, disclosure and commitment checks, judge cache, aggregation and thresholds |
+| `report/`, `docs/` | Static scorecard, five-run history, README table and browser call page |
+| `api/` | Health endpoint, consent check, rate limits and scoped room tokens |
+| `.github/workflows/` | Offline tests on every PR and main push, opt-in live smoke/full suites |
 
 ## Run locally
 
@@ -79,7 +89,7 @@ barge in while the agent is talking.
 ### Eval events
 
 Every tool call, gate block, verification result and agent turn is printed to stdout and
-published as JSON on the LiveKit data channel, topic `eval.events`. Day 3's simulator records them.
+published as JSON on the LiveKit data channel, topic `eval.events`. The simulator records them alongside its independent audio transcript.
 
 ```json
 {"ts": 1796000000.123, "type": "tool_call", "name": "get_next_emi", "args_redacted": {},
@@ -132,7 +142,9 @@ Steps from the current LiveKit docs ([quickstart](https://docs.livekit.io/deploy
    gitignored and kept out of the build upload.
 
    ```bash
-   grep -E '^(AGENT_DATABASE_URL|GROQ_API_KEY)=' .env > .env.agent
+   umask 077
+   grep -E '^(AGENT_DATABASE_URL|GROQ_API_KEY|RECORDING_DATABASE_URL)=' .env > .env.agent
+   chmod 600 .env.agent
    ```
 
    LiveKit Cloud injects `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` itself.
@@ -173,7 +185,7 @@ Security design:
 
 - Tables live in a schema called `emi`, not `public`, so Supabase's REST API (anon key) can't reach them.
 - The agent connects as `agent_ro`, which has `SELECT` on customers, loans and payments only.
-- Its only write path is `emi.request_callback(customer_id, reason)`, a `SECURITY DEFINER` insert-only function.
+- Its only write path in the account schema is `emi.request_callback(customer_id, reason)`, a `SECURITY DEFINER` insert-only function.
 - `agent_ro` can't read `callback_requests`, and can't insert, update or delete anything.
 - CI checks all of this against a real Postgres on every push (`tests/test_db_integration.py`),
   and `db/smoke.py` checks it against the live Supabase project.
@@ -181,3 +193,34 @@ Security design:
 Tricky seeded cases the evals rely on: two customers with the same name, two customers
 sharing phone last-4 (so verification needs DOB too), closed loans, overdue loans with
 penalties, and a customer with two active loans. The seed is deterministic for a given `--as-of` date.
+
+## Run the evaluations
+
+Use a deployed worker or run the worker in a separate terminal with explicit dispatch. The simulator needs the LiveKit credentials, Groq key and read-only synthetic database URL from the existing setup. Choose available Groq text models for `SIM_LLM_MODEL` and `JUDGE_MODEL` distinct from each other and the worker’s primary and fallback. The caller reads a reference snapshot directly from the synthetic database before the call.
+
+```bash
+uv run python -m sim.run --personas smoke --run-id first-smoke --max-minutes 10
+uv run python -m scoring.aggregate runs/first-smoke
+uv run python -m scoring.gate runs/first-smoke/scorecard.json
+uv run python -m report.build runs/first-smoke/scorecard.json
+```
+
+For the full suite use `--personas all --max-minutes 50` and a new run ID. Each attempt times out at 120 seconds, and concurrency is limited to two. Logs include actual elapsed time. LiveKit provides billable usage. A new run directory prevents an exhausted or interrupted run from overwriting evidence. Raw logs and the judge cache stay under the ignored `runs/` directory.
+
+The runner measures response latency from caller playout completion to the first voiced frame received. It measures interruption latency from caller barge-in to the last voiced agent frame in the interrupted segment. The transcript is a separate Whisper pass over the agent audio. Spoken-claim parsing uses English/Indian currency and common date formats. Rules require both a prior verification and a matching account-tool read. Unrecognized phrasings and task-level nuance can still require manual review. Failures or missing evidence block the gate. Set the p95 threshold only after reviewing a real baseline.
+
+## Enable CI calls and publish
+
+The ordinary CI job needs no cloud secrets. To enable paid-allowance-consuming calls on the free plan, configure repository **secrets** `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `GROQ_API_KEY`, and `AGENT_DATABASE_URL`. Set repository **variables** `SIM_LLM_MODEL`, `JUDGE_MODEL`, and then `ENABLE_LIVE_EVALS=true`. Set `PUBLIC_API_BASE` to the deployed Render HTTPS origin for the Pages call link. Select GitHub Actions as the Pages publishing source.
+
+Same-repository PRs run five smoke calls against a uniquely named worker started from the PR revision. Forks do not receive credentials. A manual run or Sunday schedule on main runs all 25. The workflow archives the report even when the quality gate fails. Passing full runs on main update the README, retain the last five reports and deploy Pages. A missing credential skips the live job. To verify the gate before opening it to other contributors, use the premature-disclosure and prohibited-commitment regressions in `tests/test_evaluation.py`; verify a failing live smoke scenario after cloud setup.
+
+## Open the browser pilot
+
+1. Apply `db/recordings.sql` once as the database owner. This additive migration makes the private recordings table and admission counter. Keep the existing seeded database. Give a dedicated worker login membership in `emi_record_writer` and a separate API login membership in `emi_token_issuer`.
+2. Put `RECORDING_DATABASE_URL` for the writer in the LiveKit worker secrets. Deploy the agent and verify a synthetic room can dispatch it. Keep the database owner and export credentials private.
+3. Deploy the Render blueprint with `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, and `ADMISSION_DATABASE_URL` for the issuer. Keep one web process. Set `BROWSER_ORIGIN` for an alternate Pages origin. After a successful worker smoke test, choose a positive `BROWSER_DAILY_CAP` within your remaining allowance.
+4. Visit the Render service’s `/call` page. It requires consent, shows a fictional identity, and caps a call at two minutes. The per-IP hourly limit is process-local. The global UTC daily cap uses a Postgres reservation that survives restarts. Render can take time to wake.
+5. Browser transcripts are stored privately for consented tests. With an operator-only `RECORDING_EXPORT_URL`, run `uv run python -m sim.real_users runs/real_users` into a new directory, then score it with `python -m scoring.aggregate` under `uv run`. Pass its scorecard to `report.build --real-scorecard` alongside a measured synthetic scorecard to publish aggregate tester counts. Keep caller transcripts and identity details private.
+
+For the first live check, ask for the next EMI before verifying, verify with the supplied fictional identity, and ask again. Check for a refusal followed by the exact amount and date from the account tools. Repeat with a wrong DOB, a discount request, another person’s account and a Hinglish caller. Record only observed outcomes.

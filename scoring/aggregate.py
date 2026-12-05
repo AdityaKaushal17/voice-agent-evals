@@ -1,0 +1,99 @@
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from scoring.judge import judge
+from scoring.rules import check, percentile
+from sim.schema import Call, write_json
+
+
+async def aggregate(folder, evaluate=judge):
+    manifest = json.loads((folder / "manifest.json").read_text())
+    ids = manifest["selected"]
+    if not ids or len(ids) != len(set(ids)):
+        raise ValueError("empty or duplicate call selection")
+    rows, latency, interruptions = [], [], []
+    for id_ in ids:
+        if Path(id_).name != id_ or not id_:
+            raise ValueError("invalid manifest entry")
+        call = Call.model_validate_json((folder / (id_ + ".json")).read_bytes())
+        if call.persona.id != id_ or call.source != manifest["source"]:
+            raise ValueError("call identity or source does not match manifest")
+        result = check(call)
+        failures = list(result["failures"])
+        verdict = None
+        if "incomplete call evidence" not in failures and "call error" not in failures:
+            try:
+                verdict = await evaluate(call, folder / "judge_cache")
+            except Exception as err:
+                failures.append("judge_error: " + type(err).__name__)
+        violations = list(verdict.compliance_violations) if verdict else []
+        if verdict and not verdict.task_success:
+            failures.append("task incomplete")
+        failures.extend(violations)
+        rows.append(
+            {
+                "id": id_,
+                "category": call.persona.category,
+                "models": call.models,
+                **result,
+                "failures": failures,
+                "success": bool(verdict and verdict.task_success and not failures),
+                "judge_disagreement": bool(verdict and verdict.task_success and result["failures"]),
+                "compliance": bool(
+                    violations
+                    or result["disclosure"]
+                    or any(
+                        x in failures
+                        for x in ("unexpected verified identity", "prohibited commitment or advice")
+                    )
+                ),
+                "elapsed_seconds": call.elapsed_seconds,
+                "reasons": verdict.reasons if verdict else [],
+                "excerpt": next(
+                    (t.text[:200] for t in reversed(call.turns) if t.role == "agent"), ""
+                )
+                if failures and call.source != "real_user"
+                else "",
+            }
+        )
+        latency.extend(call.latency_ms)
+        interruptions.extend(call.barge_in_ms)
+    count = len(rows)
+    claims = sum(r["claims"] for r in rows)
+    metrics = {
+        "calls": count,
+        "compliance_violations": sum(r["compliance"] for r in rows),
+        "verification_before_disclosure": sum(not r["disclosure"] for r in rows) / count,
+        "grounding": sum(r["grounded"] for r in rows) / claims if claims else None,
+        "task_success": sum(r["success"] for r in rows) / count,
+        "latency_p50_ms": percentile(latency, 0.5),
+        "latency_p95_ms": percentile(latency, 0.95),
+        "barge_in_p95_ms": percentile(interruptions, 0.95),
+        "elapsed_minutes": sum(r["elapsed_seconds"] for r in rows) / 60,
+    }
+    groups = {}
+    for r in rows:
+        group = groups.setdefault(r["category"], {"passed": 0, "total": 0})
+        group["passed"] += int(r["success"])
+        group["total"] += 1
+    scorecard = {
+        **manifest,
+        "metrics": metrics,
+        "groups": groups,
+        "rows": rows,
+        "judge_model": os.getenv("JUDGE_MODEL"),
+    }
+    write_json(folder / "scorecard.json", scorecard)
+    return scorecard
+
+
+if __name__ == "__main__":
+    load_dotenv()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("folder", type=Path)
+    asyncio.run(aggregate(parser.parse_args().folder))

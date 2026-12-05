@@ -1,0 +1,80 @@
+"""Run the worker from the revision under test with a unique dispatch name."""
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+REQUIRED = (
+    "LIVEKIT_URL",
+    "LIVEKIT_API_KEY",
+    "LIVEKIT_API_SECRET",
+    "AGENT_DATABASE_URL",
+    "GROQ_API_KEY",
+    "SIM_LLM_MODEL",
+    "JUDGE_MODEL",
+)
+
+
+def main():
+    load_dotenv()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("suite", choices=("smoke", "all"))
+    parser.add_argument("run_id")
+    args = parser.parse_args()
+    missing = [key for key in REQUIRED if not os.getenv(key)]
+    if missing:
+        raise SystemExit("Missing configuration: " + ", ".join(missing))
+    os.environ["LIVEKIT_AGENT_NAME"] = "emi-eval-" + args.run_id
+    folder = Path("runs") / args.run_id
+    with tempfile.TemporaryFile(mode="w+b") as log:
+        worker = subprocess.Popen(
+            [sys.executable, "-m", "agent.worker", "start"], stdout=log, stderr=log
+        )
+        try:
+            ready = False
+            for _ in range(90):
+                if worker.poll() is not None:
+                    break
+                # pread leaves the worker's current output offset intact
+                if b"registered worker" in os.pread(log.fileno(), 512_000, 0).lower():
+                    ready = True
+                    break
+                time.sleep(1)
+            if not ready:
+                raise SystemExit(
+                    "worker did not register; check LiveKit project and worker configuration"
+                )
+            run = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "sim.run",
+                    "--personas",
+                    args.suite,
+                    "--run-id",
+                    args.run_id,
+                ],
+                check=False,
+            )
+        finally:
+            worker.terminate()
+            try:
+                worker.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
+    subprocess.run([sys.executable, "-m", "scoring.aggregate", str(folder)], check=True)
+    score = str(folder / "scorecard.json")
+    subprocess.run([sys.executable, "-m", "report.build", score], check=True)
+    subprocess.run([sys.executable, "-m", "scoring.gate", score], check=True)
+    raise SystemExit(run.returncode)
+
+
+if __name__ == "__main__":
+    main()

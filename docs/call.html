@@ -1,0 +1,42 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Call the EMI test helpline</title>
+<style>
+:root{font:17px/1.55 'DM Sans',system-ui,sans-serif;color:#152e32;background:#f2f5ef}*{box-sizing:border-box}body{margin:0}main{max-width:640px;margin:7vh auto;padding:32px}h1{font-size:clamp(2.3rem,7vw,4.5rem);letter-spacing:-.065em;line-height:1.03;margin:1.2rem 0}label{display:block;margin:1.5rem 0}button{background:#194e48;color:white;font:inherit;font-weight:650;border:0;border-radius:7px;padding:12px 21px;cursor:pointer}button:disabled{opacity:.45;cursor:default}#end{background:#743f39}#state{min-height:1.6em}li{margin:.55em 0}aside{padding:15px;background:white;border-radius:7px}</style>
+</head><body><main><h1>Call the EMI test helpline</h1><p>Ask about a fictional loan in English or Hinglish. Use headphones and the test identity shown when you connect.</p>
+<label><input id="agree" type="checkbox"> I agree to this call being recorded for testing, including transcript review and automated evaluation by the project’s AI providers. I will use only the supplied fictional identity.</label>
+<button id="start" disabled>Call the agent</button> <button id="end" disabled>Hang up</button><p id="state" role="status"></p><aside id="identity" hidden></aside><ol id="transcript" aria-label="Agent transcript"></ol>
+<script type="module">
+const $=id=>document.getElementById(id);
+let room, busy=false, generation=0;
+function reset(message){busy=false;$('agree').disabled=false;$('start').disabled=!$('agree').checked;$('end').disabled=true;$('state').textContent=message}
+$('agree').onchange=()=>{$('start').disabled=!$('agree').checked||busy};
+$('end').onclick=async()=>{generation++;const current=room;room=null;if(current)await current.disconnect();reset('Call ended.')};
+$('start').onclick=async()=>{
+  const attempt=++generation;busy=true;$('start').disabled=true;$('agree').disabled=true;$('end').disabled=false;$('transcript').replaceChildren();$('identity').hidden=true;
+  $('state').textContent='Connecting. The first call may take 30 seconds to wake up.';
+  let current;
+  try{
+    const {Room,RoomEvent,Track}=await import('https://cdn.jsdelivr.net/npm/livekit-client@2.15.6/+esm');
+    const base=location.pathname.endsWith('/call')?'':(await (await fetch('./config.json')).json()).apiBase;
+    if(!base && !location.pathname.endsWith('/call'))throw Error('The browser pilot has not opened yet.');
+    if(attempt!==generation)return;
+    const r=await fetch(base+'/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({consent:true})});
+    const data=await r.json();if(!r.ok)throw Error(data.detail||'Voice service unavailable.');
+    if(attempt!==generation)return;
+    current=new Room();room=current;
+    current.on(RoomEvent.TrackSubscribed,t=>{if(t.kind===Track.Kind.Audio){const a=t.attach();a.hidden=true;document.body.append(a)}});
+    current.on(RoomEvent.TrackUnsubscribed,t=>t.detach().forEach(a=>a.remove()));
+    current.on(RoomEvent.Disconnected,()=>{if(generation===attempt){generation++;room=null;reset('Call ended.')}});
+    current.on(RoomEvent.DataReceived,(bytes,peer,kind,topic)=>{
+      if(topic!=='eval.events')return;const e=JSON.parse(new TextDecoder().decode(bytes));
+      if(e.type==='agent_turn'){const li=document.createElement('li');li.textContent=e.result_summary;$('transcript').append(li)}
+    });
+    await current.connect(data.url,data.token);
+    if(attempt!==generation){await current.disconnect();return}
+    await current.startAudio();await current.localParticipant.setMicrophoneEnabled(true);
+    if(attempt!==generation){await current.disconnect();return}
+    $('identity').hidden=false;$('identity').textContent='Test identity · Last four digits '+data.example.last4+' · Date of birth '+data.example.dob;
+    $('state').textContent='Connected. Ask when your next EMI is due.';
+  }catch(e){const active=attempt===generation;if(active)generation++;if(current)await current.disconnect();if(active){room=null;reset(e.message||'Connection failed.');}}
+};
+</script></main></body></html>

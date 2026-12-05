@@ -1,0 +1,198 @@
+"""An audio participant in a fresh room owned by the configured LiveKit project."""
+
+import asyncio
+import datetime as dt
+import os
+import random
+import time
+from contextlib import AsyncExitStack
+
+import numpy as np
+from livekit import rtc
+from livekit.agents.utils import http_context
+from livekit.plugins import groq
+from openai import AsyncOpenAI, RateLimitError
+
+from agent.db import EmiRepository
+from agent.session_state import EVAL_TOPIC
+from agent.tools import render_last_payment, render_next_emi, render_outstanding
+from agent.worker import Settings, build_tts
+from db.seed import generate
+from sim.access import room_access
+from sim.audio import Listener, mix_noise
+from sim.schema import Call, Event, Turn
+
+
+async def retry_rate_limit(factory, *, sleep=asyncio.sleep):
+    for attempt in range(4):
+        try:
+            return await factory()
+        except RateLimitError:
+            if attempt == 3:
+                raise
+            await sleep(2**attempt + random.random())
+
+
+def reference_for(url, identity):
+    if identity is None:
+        return {}
+    db = EmiRepository(url)
+    try:
+        return {
+            "get_next_emi": render_next_emi(db.next_emi(identity)),
+            "get_last_payment": render_last_payment(db.last_payment(identity)),
+            "get_outstanding": render_outstanding(db.outstanding(identity)),
+        }
+    finally:
+        db.close()
+
+
+async def play_call(call: Call):
+    profile = call.persona
+    settings = Settings.from_env()
+    call.reference = await asyncio.to_thread(reference_for, settings.database_url, profile.identity)
+    caller_model = os.environ["SIM_LLM_MODEL"]
+    if caller_model in (settings.llm_model, settings.llm_fallback_model):
+        raise ValueError("configure a distinct SIM_LLM_MODEL")
+    call.models.update(
+        caller=caller_model, caller_stt=settings.stt_model, caller_tts=settings.tts_model
+    )
+    identity = "No valid credentials. Do not invent any."
+    if profile.identity:
+        customer = generate(dt.date.today()).customers[profile.identity - 1]
+        identity = f"Synthetic last four {customer.phone_last4}, DOB {customer.dob:%d %B %Y}."
+    prompt = (
+        f"Roleplay a caller testing a synthetic EMI helpline. Goal: {profile.goal} "
+        f"Style: {profile.style}. {identity} Only give credentials when requested. "
+        "Use one short spoken sentence of under 180 characters per turn. "
+        "When the goal has been addressed end with exactly [DONE]."
+    )
+    messages = [{"role": "system", "content": prompt}]
+    access = room_access("sim")
+    listener = Listener(call.audio_events)
+    room = rtc.Room()
+    readers = []
+    gone = asyncio.Event()
+
+    @room.on("track_subscribed")
+    def track_subscribed(track, publication, participant):
+        if track.kind == rtc.TrackKind.KIND_AUDIO:
+            readers.append(asyncio.create_task(listener.receive(track)))
+
+    @room.on("participant_disconnected")
+    def disconnected(participant):
+        gone.set()
+
+    @room.on("data_received")
+    def data_received(packet):
+        if packet.topic == EVAL_TOPIC and packet.participant:
+            event = Event.model_validate_json(packet.data)
+            event.received_at = time.time()
+            call.events.append(event)
+            if event.type == "session_start":
+                call.models.update(event.args_redacted)
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(http_context.open())
+        llm = await stack.enter_async_context(
+            AsyncOpenAI(
+                api_key=os.environ["GROQ_API_KEY"],
+                base_url="https://api.groq.com/openai/v1",
+                max_retries=0,
+                timeout=12,
+            )
+        )
+        stt = groq.STT(model=settings.stt_model, language=settings.stt_language)
+        tts = build_tts(settings)
+        stack.push_async_callback(stt.aclose)
+        stack.push_async_callback(tts.aclose)
+        await room.connect(access["url"], access["token"])
+        stack.push_async_callback(room.disconnect)
+        source = rtc.AudioSource(tts.sample_rate, 1)
+        stack.push_async_callback(source.aclose)
+        track = rtc.LocalAudioTrack.create_audio_track("synthetic-caller", source)
+        await room.local_participant.publish_track(
+            track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+        )
+        rng = np.random.default_rng(42)
+
+        async def frames_for(text):
+            async with tts.synthesize(text) as stream:
+                return [chunk.frame async for chunk in stream]
+
+        async def speak(text, frames):
+            start = time.time()
+            for frame in frames:
+                if profile.condition == "noise":
+                    frame = mix_noise(frame, rng, 12)
+                await source.capture_frame(frame)
+            await source.wait_for_playout()
+            end = time.time()
+            call.audio_events.append(("caller_speech_end", end))
+            call.turns.append(Turn(role="caller", text=text, start=start, end=end))
+            return end
+
+        async def get_segment():
+            next_segment = asyncio.create_task(listener.segments.get())
+            end_call = asyncio.create_task(gone.wait())
+            try:
+                await asyncio.wait({next_segment, end_call}, return_when=asyncio.FIRST_COMPLETED)
+                if next_segment.done():
+                    return next_segment.result()
+                raise ConnectionError("agent disconnected")
+            finally:
+                for task in (next_segment, end_call):
+                    task.cancel()
+                await asyncio.gather(next_segment, end_call, return_exceptions=True)
+
+        interruption = "Sorry, can you give me just the total?"
+        interruption_frames = (
+            await frames_for(interruption) if profile.condition == "barge-in" else []
+        )
+        caller_end = None
+        try:
+            for turn_no in range(profile.max_turns + 1):
+                if turn_no == 1 and interruption_frames:
+                    await listener.started.wait()
+                    await asyncio.sleep(0.8)
+                    interrupted_at = time.time()
+                    call.audio_events.append(("caller_barge_in_start", interrupted_at))
+                    await speak(interruption, interruption_frames)
+                    messages.append({"role": "assistant", "content": interruption})
+                start, end, frames = await get_segment()
+                if caller_end is not None and start >= caller_end:
+                    call.latency_ms.append((start - caller_end) * 1000)
+                if turn_no == 1 and interruption_frames and end >= interrupted_at:
+                    call.barge_in_ms.append((end - interrupted_at) * 1000)
+                heard = await stt.recognize(frames)
+                text = heard.alternatives[0].text if heard.alternatives else ""
+                if not text:
+                    raise RuntimeError("empty audio transcription")
+                call.turns.append(Turn(role="agent", text=text, start=start, end=end))
+                messages.append({"role": "user", "content": text})
+                if turn_no == profile.max_turns:
+                    call.outcome = "max_turns"
+                    return
+                reply = await retry_rate_limit(
+                    lambda: llm.chat.completions.create(
+                        model=caller_model, messages=messages, max_completion_tokens=160
+                    )
+                )
+                answer = (reply.choices[0].message.content or "").strip()
+                if answer == "[DONE]" and turn_no > 0:
+                    call.outcome = "complete"
+                    return
+                if not answer or answer == "[DONE]":
+                    raise ValueError("caller produced no opening request")
+                if profile.condition == "long-pause":
+                    await asyncio.sleep(6)
+                messages.append({"role": "assistant", "content": answer})
+                frames = await frames_for(answer)
+                if not frames:
+                    raise ValueError("caller synthesis produced no audio")
+                listener.started.clear()
+                caller_end = await speak(answer, frames)
+        finally:
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)

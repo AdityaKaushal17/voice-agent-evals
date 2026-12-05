@@ -23,7 +23,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from livekit import rtc
+from livekit import api, rtc
 from livekit.agents import (
     Agent,
     AgentServer,
@@ -43,6 +43,7 @@ from agent.normalize import speak_amounts
 from agent.prompt import GREETING, SYSTEM_PROMPT
 from agent.session_state import AGENT_TURN, EVAL_TOPIC, SESSION_START, EvalEvent, SessionState
 from agent.tools import EmiTools, build_function_tools
+from sim.real_users import BrowserRecording
 
 logger = logging.getLogger("emi-agent")
 
@@ -193,12 +194,33 @@ async def entrypoint(ctx: JobContext) -> None:
     state.sinks += [stdout_sink, publisher]
 
     repo = EmiRepository(settings.database_url)
-    warm_db = asyncio.create_task(_connect_quietly(repo))  # overlaps with the greeting
+
+    browser = ctx.job.room.name.startswith("emi-real_user-")
+    recording = BrowserRecording(ctx.job.room.name, settings) if browser else None
+    if browser and not os.getenv("RECORDING_DATABASE_URL"):
+        raise RuntimeError("Browser pilot requires private transcript storage")
+
+    warm_db = asyncio.create_task(_connect_quietly(repo))
+
+    async def end_pilot_call():
+        await asyncio.sleep(120)
+        try:
+            await ctx.api.room.delete_room(api.DeleteRoomRequest(room=ctx.job.room.name))
+        finally:
+            ctx.shutdown("browser call time limit")
+
+    deadline = asyncio.create_task(end_pilot_call()) if browser else None
 
     async def shutdown() -> None:
+        if deadline:
+            deadline.cancel()
         warm_db.cancel()
         await publisher.drain()
-        await asyncio.to_thread(repo.close)
+        try:
+            if recording:
+                await asyncio.to_thread(recording.finish, state, repo)
+        finally:
+            await asyncio.to_thread(repo.close)
 
     ctx.add_shutdown_callback(shutdown)
 
@@ -221,6 +243,9 @@ async def entrypoint(ctx: JobContext) -> None:
         use_tts_aligned_transcript=False,
     )
     session.on("conversation_item_added", agent_turn_logger(state))
+
+    if recording:
+        session.on("conversation_item_added", recording.turn)
 
     agent = EmiAgent(build_function_tools(EmiTools(repo, state)))
     await session.start(agent=agent, room=ctx.room)

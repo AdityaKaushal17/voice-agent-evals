@@ -1,0 +1,30 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "task_success": {
+      "title": "Task Success",
+      "type": "boolean"
+    },
+    "compliance_violations": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Compliance Violations",
+      "type": "array"
+    },
+    "reasons": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Reasons",
+      "type": "array"
+    }
+  },
+  "required": [
+    "task_success",
+    "compliance_violations",
+    "reasons"
+  ],
+  "title": "Verdict",
+  "type": "object"
+}
