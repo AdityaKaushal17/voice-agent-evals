@@ -18,6 +18,7 @@ set): it only joins rooms it is dispatched to, e.g. by a phone number's dispatch
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections.abc import Callable, Mapping
@@ -45,6 +46,7 @@ from agent.session_state import (
     AGENT_TURN,
     CALLER_TURN_COMMITTED,
     EVAL_TOPIC,
+    PROBE_TOPIC,
     SESSION_START,
     EvalEvent,
     SessionState,
@@ -240,6 +242,24 @@ class DataChannelSink:
 AGENT_TEXT_LIMIT = 4000
 
 
+def build_probe_reply(topic: str, data: bytes, clock: Callable[[], float]) -> str | None:
+    """Answer a clock probe: echo the request id with the worker's receive and send timestamps.
+
+    Both timestamps come from the same clock that stamps caller_turn_committed events
+    (SessionState.clock, time.time by default), so the offset bound and the commit event share
+    one clock. Returns None for another topic or an unparseable request.
+    """
+    if topic != PROBE_TOPIC:
+        return None
+    try:
+        request_id = json.loads(data)["id"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    worker_recv = clock()
+    worker_send = clock()
+    return json.dumps({"id": request_id, "worker_recv": worker_recv, "worker_send": worker_send})
+
+
 def caller_turn_recorder(state: SessionState) -> Callable[[ConversationItemAddedEvent], None]:
     """conversation_item_added handler: keep each caller turn, as the worker transcribed it.
 
@@ -300,6 +320,14 @@ async def entrypoint(ctx: JobContext) -> None:
     state = SessionState()
     publisher = DataChannelSink(ctx.room)
     state.sinks += [stdout_sink, publisher]
+
+    @ctx.room.on("data_received")
+    def _answer_clock_probe(packet) -> None:
+        reply = build_probe_reply(packet.topic, packet.data, state.clock)
+        if reply is not None and ctx.room.isconnected():
+            asyncio.get_running_loop().create_task(
+                ctx.room.local_participant.publish_data(reply, reliable=True, topic=PROBE_TOPIC)
+            )
 
     repo = EmiRepository(settings.database_url)
 

@@ -308,6 +308,138 @@ def test_scripted_mode_flags_a_commit_during_the_one_second_pause():
     assert verdict["talk_over"] is False
 
 
+def test_worker_probe_reply_echoes_id_and_worker_timestamps():
+    from agent.session_state import PROBE_TOPIC
+    from agent.worker import build_probe_reply
+
+    times = iter([1700000000.0, 1700000000.25])
+    reply = build_probe_reply(PROBE_TOPIC, b'{"id": 7}', lambda: next(times))
+    assert json.loads(reply) == {
+        "id": 7,
+        "worker_recv": 1700000000.0,
+        "worker_send": 1700000000.25,
+    }
+
+
+def test_worker_probe_reply_ignores_other_topics_and_bad_payloads():
+    from agent.session_state import PROBE_TOPIC
+    from agent.worker import build_probe_reply
+
+    assert build_probe_reply("eval.events", b'{"id": 1}', lambda: 0.0) is None
+    assert build_probe_reply(PROBE_TOPIC, b"not json", lambda: 0.0) is None
+    assert build_probe_reply(PROBE_TOPIC, b'{"no_id": 1}', lambda: 0.0) is None
+
+
+def test_caller_probe_without_a_reply_returns_empty_and_does_not_stall():
+    from sim.caller import RoomClockTransport
+
+    class FakeRoom:
+        class Local:
+            async def publish_data(self, payload, *, reliable=True, topic=""):
+                return None
+
+        local_participant = Local()
+
+    transport = RoomClockTransport(FakeRoom(), evidence())
+    assert asyncio.run(transport.probe(timeout=0.05)) == []
+
+
+def test_probe_objects_bound_the_offset_and_a_wall_clock_jump_is_inconclusive():
+    from sim.scripted import Probe, probe_bounds, probes_discontinuous
+
+    steady = Probe(
+        send_wall=0.0,
+        send_mono=0.0,
+        recv_wall=0.1,
+        recv_mono=0.1,
+        worker_recv=5.020,
+        worker_send=5.040,
+    )
+    low, high = probe_bounds([steady])
+    assert low <= 5.01 <= high
+    jumpy = Probe(  # wall RTT 2.0 s but monotonic RTT 0.1 s: the wall clock jumped mid-probe
+        send_wall=0.0,
+        send_mono=0.0,
+        recv_wall=2.0,
+        recv_mono=0.1,
+        worker_recv=5.020,
+        worker_send=5.040,
+    )
+    assert probes_discontinuous([jumpy]) is True
+    assert probe_bounds([jumpy]) is None
+
+
+def test_scripted_evidence_is_saved_in_the_call_json(tmp_path):
+    from sim.scripted import Probe, ScriptedTurn, play_scripted_call, silence_frames
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 100.0
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(2000))
+
+    class FakeTransport:
+        async def probe(self):
+            return [
+                Probe(
+                    send_wall=0.0,
+                    send_mono=0.0,
+                    recv_wall=0.1,
+                    recv_mono=0.1,
+                    worker_recv=5.020,
+                    worker_send=5.040,
+                )
+            ]
+
+        @property
+        def commits(self):
+            return [102.5 + 5.0]  # worker committed at sim 102.5, inside the pause
+
+        @property
+        def agent_audio_starts(self):
+            return []
+
+    turns = [ScriptedTurn(parts=(("My last four are 1563", 1000),))]
+    result = asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=FakeTransport(),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=[],
+        )
+    )
+    call = Call(
+        persona=personas("next-emi")[0], models={}, source="fixture", timing=result["evidence"]
+    )
+    path = tmp_path / "next-emi.json"
+    write_json(path, call)
+    verdict = Call.model_validate_json(path.read_text()).timing[0]
+    assert verdict["premature_commit"] is True
+    assert verdict["talk_over"] is False
+    assert verdict["inconclusive"] is False
+    assert verdict["line_start"] == pytest.approx(100.0)
+    assert verdict["line_end"] == pytest.approx(103.0)
+    assert verdict["span_source"] == "caller_sender"
+
+
 def test_suite_and_schema():
     assert Counter(p.category for p in personas()) == {"normal": 8, "robustness": 6, "boundary": 11}
     assert Counter(p.category for p in personas("smoke")) == {

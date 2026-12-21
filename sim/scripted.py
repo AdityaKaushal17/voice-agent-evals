@@ -144,6 +144,26 @@ class ScriptedTurn:
     parts: tuple[tuple[str, int], ...]  # (text to speak, pause_ms of silence after it)
 
 
+@dataclass(frozen=True)
+class Probe:
+    """One clock round trip: caller send/receive (wall and monotonic) plus the worker's times."""
+
+    send_wall: float
+    send_mono: float
+    recv_wall: float
+    recv_mono: float
+    worker_recv: float
+    worker_send: float
+    tolerance: float = 0.05
+
+    @property
+    def continuous(self) -> bool:
+        """The wall clock did not jump mid-probe (wall RTT matches monotonic RTT)."""
+        wall_rtt = self.recv_wall - self.send_wall
+        mono_rtt = self.recv_mono - self.send_mono
+        return abs(wall_rtt - mono_rtt) <= self.tolerance
+
+
 def turns_from_env(raw: str | None) -> tuple[ScriptedTurn, ...]:
     """Parse SIM_SCRIPTED_TURNS: a JSON list of turns, each {"parts": [[text, pause_ms], ...]}."""
     if not raw:
@@ -177,12 +197,31 @@ async def run_scripted_turn(*, sender, clock, turn, synthesise, trail, sample_ra
 
 
 def probe_bounds(probes, *, drift_ppm: float = 50.0, call_seconds: float = 0.0):
-    """Offset bounds from round trips, widened by a clock-drift allowance over the call."""
-    bounds = offset_bounds(probes)
+    """Offset bounds from round trips, widened by a clock-drift allowance over the call.
+
+    Accepts Probe objects (wall-clock, with a discontinuity check) or plain
+    (send_sim, worker_ts, recv_sim) tuples. Returns None when no consistent bound exists,
+    including when a probe shows a wall-clock jump.
+    """
+    if probes and isinstance(probes[0], Probe):
+        if any(not p.continuous for p in probes):
+            return None
+        trips = []
+        for p in probes:
+            trips.append((p.send_wall, p.worker_recv, p.recv_wall))
+            trips.append((p.send_wall, p.worker_send, p.recv_wall))
+        bounds = offset_bounds(trips)
+    else:
+        bounds = offset_bounds(probes)
     if bounds is None:
         return None
     drift = drift_ppm * 1e-6 * max(call_seconds, 0.0)
     return bounds[0] - drift, bounds[1] + drift
+
+
+def probes_discontinuous(probes) -> bool:
+    """True when a probe shows a wall-clock jump (only Probe objects carry that check)."""
+    return any(isinstance(p, Probe) and not p.continuous for p in probes)
 
 
 def timing_evidence(
@@ -206,7 +245,10 @@ def timing_evidence(
     bounds = probe_bounds(probes, drift_ppm=drift_ppm, call_seconds=call_seconds)
     unavailable = {"premature_commit": None, "talk_over": None, "inconclusive": True}
     if bounds is None:
-        return {**unavailable, "uncertainty_ms": None, "reason": "offset bound unavailable"}
+        reason = (
+            "clock discontinuity" if probes_discontinuous(probes) else "offset bound unavailable"
+        )
+        return {**unavailable, "uncertainty_ms": None, "reason": reason}
     uncertainty_ms = (bounds[1] - bounds[0]) / 2 * 1000
     if uncertainty_ms > max_uncertainty_ms:
         return {
@@ -272,7 +314,7 @@ async def play_scripted_call(
     ]
     call_seconds = clock() - call_start
     probes += list(await transport.probe())
-    bounds = offset_bounds(probes)
+    bounds = probe_bounds(probes, call_seconds=call_seconds)
     midpoint = None if bounds is None else (bounds[0] + bounds[1]) / 2
     commits = list(transport.commits)
     audio = list(transport.agent_audio_starts)
@@ -282,16 +324,20 @@ async def play_scripted_call(
         if midpoint is not None:
             inside = [c for c in commits if start <= c - midpoint <= end]
             commit = inside[0] if inside else None
-        evidence.append(
-            timing_evidence(
-                line_start=start,
-                line_end=end,
-                commit_ts=commit,
-                agent_audio_starts=[a for a in audio if start <= a < end],
-                probes=probes,
-                drift_ppm=drift_ppm,
-                call_seconds=call_seconds,
-                max_uncertainty_ms=max_uncertainty_ms,
-            )
+        verdict = timing_evidence(
+            line_start=start,
+            line_end=end,
+            commit_ts=commit,
+            agent_audio_starts=[a for a in audio if start <= a < end],
+            probes=probes,
+            drift_ppm=drift_ppm,
+            call_seconds=call_seconds,
+            max_uncertainty_ms=max_uncertainty_ms,
         )
+        # Sender-side span: when the simulator handed the audio to the sender and waited for
+        # playout. It cannot establish when the worker received the final audio frame.
+        verdict["line_start"] = start
+        verdict["line_end"] = end
+        verdict["span_source"] = "caller_sender"
+        evidence.append(verdict)
     return {"spans": spans, "probes": probes, "evidence": evidence}

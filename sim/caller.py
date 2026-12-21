@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime as dt
+import json
 import os
 import random
 import re
@@ -17,14 +18,14 @@ from openai import AsyncOpenAI, RateLimitError
 
 from agent.db import EmiRepository
 from agent.normalize import spoken_dates, spoken_last4s
-from agent.session_state import CALLER_TURN_COMMITTED, EVAL_TOPIC
+from agent.session_state import CALLER_TURN_COMMITTED, EVAL_TOPIC, PROBE_TOPIC
 from agent.tools import render_last_payment, render_next_emi, render_outstanding
 from agent.worker import Settings, build_tts
 from db.seed import generate
 from sim.access import room_access
 from sim.audio import Listener, mix_noise
 from sim.schema import Call, Event, Turn
-from sim.scripted import play_scripted_call, turns_from_env
+from sim.scripted import Probe, play_scripted_call, turns_from_env
 
 DONE = re.compile(r"\[\s*done\s*\]", re.IGNORECASE)
 SPEAKABLE = re.compile(r"[^\W_]")  # a letter or digit in any script
@@ -161,19 +162,61 @@ async def collect_turn(segments, agent_state, disconnected, *, quiet=0.6, timeou
 
 
 class RoomClockTransport:
-    """Worker events and clock probes for the opt-in scripted caller mode.
+    """Clock probes and worker events for the opt-in scripted caller mode.
 
-    commits: the worker's caller_turn_committed times, on the worker clock, from eval events.
-    agent_audio_starts: when the caller-heard agent audio began, on the simulator clock.
-    probe(): would time a round trip to bound the worker-to-simulator offset, but the worker does
-    not yet echo a timestamp, so it returns no round trips and the timing is inconclusive.
+    Clocks: caller_turn_committed events and the probe reply both come from the worker's
+    SessionState.clock (time.time by default), so the offset bound and the commit share a clock.
+    The caller records its own send/receive on wall and monotonic clocks; agent audio starts are
+    heard by the caller, so they are already on the simulator clock.
     """
 
-    def __init__(self, call: Call):
+    def __init__(self, room: rtc.Room, call: Call):
+        self._room = room
         self.call = call
+        self._pending: dict[int, tuple[asyncio.Future, float, float]] = {}
+        self._next_id = 0
 
-    async def probe(self) -> list:
-        return []
+    async def probe(self, timeout: float = 0.75) -> list[Probe]:
+        """Send one clock probe; return its round trip, or nothing if the reply is missing."""
+        request_id = self._next_id
+        self._next_id += 1
+        future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = (future, time.time(), time.monotonic())
+        try:
+            await self._room.local_participant.publish_data(
+                json.dumps({"id": request_id}), reliable=True, topic=PROBE_TOPIC
+            )
+        except Exception:
+            self._pending.pop(request_id, None)
+            return []
+        try:
+            return [await asyncio.wait_for(future, timeout)]
+        except TimeoutError:
+            self._pending.pop(request_id, None)
+            return []
+
+    def on_reply(self, packet) -> None:
+        try:
+            reply = json.loads(packet.data)
+            request_id = reply["id"]
+            worker_recv, worker_send = reply["worker_recv"], reply["worker_send"]
+        except (ValueError, KeyError, TypeError):
+            return
+        pending = self._pending.pop(request_id, None)
+        if pending is None:
+            return
+        future, send_wall, send_mono = pending
+        if not future.done():
+            future.set_result(
+                Probe(
+                    send_wall=send_wall,
+                    send_mono=send_mono,
+                    recv_wall=time.time(),
+                    recv_mono=time.monotonic(),
+                    worker_recv=worker_recv,
+                    worker_send=worker_send,
+                )
+            )
 
     @property
     def commits(self) -> list[float]:
@@ -212,6 +255,7 @@ async def play_call(call: Call):
     access = room_access("sim")
     listener = Listener(call.audio_events)
     room = rtc.Room()
+    transport = RoomClockTransport(room, call)
     readers = []
     gone = asyncio.Event()
     # The agent publishes its state as the lk.agent.state attribute (livekit-agents room_io).
@@ -241,6 +285,8 @@ async def play_call(call: Call):
             call.events.append(event)
             if event.type == "session_start":
                 call.models.update(event.args_redacted)
+        elif packet.topic == PROBE_TOPIC and packet.participant:
+            transport.on_reply(packet)
 
     async with AsyncExitStack() as stack:
         await stack.enter_async_context(http_context.open())
@@ -296,15 +342,16 @@ async def play_call(call: Call):
         )
         scripted = turns_from_env(os.environ.get("SIM_SCRIPTED_TURNS"))
         if scripted:
-            await play_scripted_call(
+            result = await play_scripted_call(
                 scripted,
-                transport=RoomClockTransport(call),
+                transport=transport,
                 sender=source,
                 clock=time.time,
                 synthesise=frames_for,
                 trail=call.audio_events,
                 sample_rate=tts.sample_rate,
             )
+            call.timing = result["evidence"]
             call.outcome = "complete"
             return
         caller_start = caller_end = None

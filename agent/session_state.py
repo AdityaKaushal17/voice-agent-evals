@@ -17,6 +17,7 @@ from typing import Any
 
 MAX_VERIFICATION_ATTEMPTS = 3
 EVAL_TOPIC = "eval.events"
+PROBE_TOPIC = "clock.probe"  # timestamp round trips that bound the worker-to-simulator offset
 
 # Event types
 TOOL_CALL = "tool_call"  # one per tool invocation, whatever the outcome

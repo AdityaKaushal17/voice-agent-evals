@@ -88,6 +88,8 @@ class Call(BaseModel):
     early_replies: int = Field(default=0, ge=0)
     barge_in_ms: list[float] = Field(default_factory=list)
     audio_events: list[tuple[str, float]] = Field(default_factory=list)
+    # Per-line turn-timing evidence (sender-side span, both judgments, uncertainty, reason).
+    timing: list[dict[str, Any]] = Field(default_factory=list)
     elapsed_seconds: float = Field(default=0, ge=0)
     outcome: Literal["complete", "max_turns", "error"] = "error"
     error: str | None = None
