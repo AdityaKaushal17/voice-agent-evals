@@ -128,6 +128,40 @@ def test_a_two_part_answer_with_a_one_second_gap_stays_one_turn():
     assert collected == [first, second]  # joined into one turn; nothing discarded
 
 
+def test_worker_commit_during_the_pause_is_counted_but_talk_over_is_not():
+    """The worker ended the caller's turn inside the caller's line (pause included); no audio."""
+    from scoring.timing import judge_line
+
+    # The caller's line spans 6.0..9.0 s: speech, then a deliberate trailing pause.
+    verdict = judge_line(line_start=6.0, line_end=9.0, commit_ts=8.5, agent_audio_starts=[])
+    assert verdict == {"premature_commit": True, "talk_over": False}
+
+
+def test_agent_audio_inside_the_callers_line_is_talk_over():
+    from scoring.timing import judge_line
+
+    verdict = judge_line(line_start=6.0, line_end=9.0, commit_ts=9.4, agent_audio_starts=[7.5])
+    assert verdict == {"premature_commit": False, "talk_over": True}
+
+
+def test_commit_at_or_before_the_line_is_not_a_premature_commit():
+    from scoring.timing import judge_line
+
+    # At the end: the caller had finished. Before the start: queued from an earlier line.
+    assert (
+        judge_line(line_start=6.0, line_end=9.0, commit_ts=9.0, agent_audio_starts=[])[
+            "premature_commit"
+        ]
+        is False
+    )
+    assert (
+        judge_line(line_start=6.0, line_end=9.0, commit_ts=5.5, agent_audio_starts=[])[
+            "premature_commit"
+        ]
+        is False
+    )
+
+
 def test_suite_and_schema():
     assert Counter(p.category for p in personas()) == {"normal": 8, "robustness": 6, "boundary": 11}
     assert Counter(p.category for p in personas("smoke")) == {
