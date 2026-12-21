@@ -162,6 +162,87 @@ def test_commit_at_or_before_the_line_is_not_a_premature_commit():
     )
 
 
+def test_offset_bounds_from_an_asymmetric_round_trip():
+    from scoring.timing import offset_bounds
+
+    # Sim sends at 0.000, the worker stamps 5.030, sim receives at 0.100 (30 ms up, 70 ms down).
+    low, high = offset_bounds([(0.0, 5.030, 0.100)])
+    assert low == pytest.approx(4.930, abs=1e-9)
+    assert high == pytest.approx(5.030, abs=1e-9)
+
+
+def test_offset_bounds_unavailable_without_round_trips_or_when_they_conflict():
+    from scoring.timing import offset_bounds
+
+    assert offset_bounds([]) is None
+    assert offset_bounds([(0.0, 5.030, 0.100), (0.0, 2.0, 0.100)]) is None  # disjoint bounds
+
+
+def test_five_scripted_cases_judge_premature_commit_and_talk_over():
+    from sim.scripted import CASES, build_evidence
+
+    clocks = {
+        "clean": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "premature_no_audio": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "talk_over_no_premature": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "both_signals": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "line_end_boundary": dict(offset_s=3.0, up_ms=0, down_ms=0),  # exact equality
+    }
+    assert {c.name for c in CASES} == set(clocks)
+    for case in CASES:
+        verdict = build_evidence(case, **clocks[case.name])
+        assert verdict["inconclusive"] is False, case.name
+        assert verdict["premature_commit"] is case.expected["premature_commit"], case.name
+        assert verdict["talk_over"] is case.expected["talk_over"], case.name
+
+
+def test_critical_pause_case_maps_between_clocks_and_is_premature_but_not_talk_over():
+    from scoring.timing import judge_line, map_midpoint, offset_bounds
+    from sim.scripted import CASES, line_span
+
+    case = next(c for c in CASES if c.name == "premature_no_audio")
+    line_start, line_end = line_span(0.0, case.line)
+    bounds = offset_bounds([(0.0, 0.030 + 5.0, 0.100)])  # 5 s offset, 30/70 ms asymmetry
+    worker_commit = line_start + case.commit_at_ms / 1000 + 5.0
+    mapped = map_midpoint(worker_commit, bounds)
+    assert judge_line(
+        line_start=line_start, line_end=line_end, commit_ts=mapped, agent_audio_starts=[]
+    ) == {"premature_commit": True, "talk_over": False}
+
+
+def test_timing_inconclusive_when_uncertainty_exceeds_the_bound():
+    from sim.scripted import CASES, build_evidence
+
+    case = next(c for c in CASES if c.name == "premature_no_audio")
+    verdict = build_evidence(case, offset_s=5.0, up_ms=200, down_ms=200)  # 200 ms uncertainty
+    assert verdict["inconclusive"] is True
+    assert verdict["premature_commit"] is None
+
+
+def test_timing_inconclusive_when_a_mapped_interval_straddles_the_line_end():
+    from sim.scripted import ScriptedCase, ScriptedLine, build_evidence
+
+    case = ScriptedCase(
+        name="straddle",
+        line=ScriptedLine(speech_ms=2000),
+        commit_at_ms=1980,
+        agent_audio_at_ms=(),
+        expected={"premature_commit": None, "talk_over": None},
+    )
+    verdict = build_evidence(case, offset_s=5.0, up_ms=30, down_ms=70)
+    assert verdict["inconclusive"] is True
+    assert verdict["premature_commit"] is None
+
+
+def test_record_line_span_includes_the_scripted_pause():
+    from sim.scripted import ScriptedLine, record_line
+
+    trail = []
+    start, end = record_line(trail, 10.0, ScriptedLine(speech_ms=2000, pause_ms=1000))
+    assert (start, end) == (10.0, 13.0)
+    assert trail == [("scripted_line_start", 10.0), ("scripted_line_end", 13.0)]
+
+
 def test_suite_and_schema():
     assert Counter(p.category for p in personas()) == {"normal": 8, "robustness": 6, "boundary": 11}
     assert Counter(p.category for p in personas("smoke")) == {
