@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack
 
 import numpy as np
 from livekit import rtc
+from livekit.agents.types import ATTRIBUTE_AGENT_STATE
 from livekit.agents.utils import http_context
 from livekit.plugins import groq
 from openai import AsyncOpenAI, RateLimitError
@@ -102,6 +103,62 @@ def reference_for(url, identity):
         db.close()
 
 
+def record_reply_gap(
+    call: Call, started_at: float, caller_start: float | None, caller_end: float | None
+) -> None:
+    """Record the gap, count an early reply, or ignore a segment queued from an earlier turn.
+
+    Latency is measured only when the agent starts after the caller's audio ends. A reply that
+    begins inside the caller's line (caller_start <= started_at < caller_end) is an early reply:
+    counted, not silently dropped, and kept out of the latency distribution. A segment that
+    starts before the caller's line began (started_at < caller_start) is audio queued from a
+    previous turn: neither an early reply nor a latency sample.
+    """
+    if caller_start is None or caller_end is None:
+        return
+    if started_at < caller_start:
+        return
+    gap_ms = (started_at - caller_end) * 1000
+    if gap_ms >= 0:
+        call.latency_ms.append(gap_ms)
+    else:
+        call.early_replies += 1
+
+
+async def collect_turn(segments, agent_state, disconnected, *, quiet=0.6, timeout=8.0):
+    """Collect every agent segment for one reply into a single turn.
+
+    Waits for at least one segment, then keeps collecting until the agent is back to
+    "listening" and no further segment arrives within `quiet`, or `timeout` caps it. Segments
+    are joined into one turn and nothing is discarded. Raises ConnectionError if the agent
+    disconnects first.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    collected = []
+    while loop.time() < deadline:
+        wait = min(quiet, max(deadline - loop.time(), 0.0))
+        take = asyncio.create_task(segments.get())
+        gone = asyncio.create_task(disconnected.wait())
+        done, _ = await asyncio.wait(
+            {take, gone}, timeout=wait, return_when=asyncio.FIRST_COMPLETED
+        )
+        got_segment = take in done
+        disconnected_now = gone in done
+        for task in (take, gone):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(take, gone, return_exceptions=True)
+        if got_segment:
+            collected.append(take.result())
+            continue
+        if disconnected_now:
+            raise ConnectionError("agent disconnected")
+        if collected and agent_state() == "listening":
+            break
+    return collected
+
+
 async def play_call(call: Call):
     profile = call.persona
     settings = Settings.from_env()
@@ -132,11 +189,20 @@ async def play_call(call: Call):
     room = rtc.Room()
     readers = []
     gone = asyncio.Event()
+    # The agent publishes its state as the lk.agent.state attribute (livekit-agents room_io).
+    agent_state = {"value": "initializing"}
 
     @room.on("track_subscribed")
     def track_subscribed(track, publication, participant):
+        if ATTRIBUTE_AGENT_STATE in participant.attributes:
+            agent_state["value"] = participant.attributes[ATTRIBUTE_AGENT_STATE]
         if track.kind == rtc.TrackKind.KIND_AUDIO:
             readers.append(asyncio.create_task(listener.receive(track)))
+
+    @room.on("participant_attributes_changed")
+    def attributes_changed(changed, participant):
+        if ATTRIBUTE_AGENT_STATE in changed:
+            agent_state["value"] = changed[ATTRIBUTE_AGENT_STATE]
 
     @room.on("participant_disconnected")
     def disconnected(participant):
@@ -189,20 +255,7 @@ async def play_call(call: Call):
             end = time.time()
             call.audio_events.append(("caller_speech_end", end))
             call.turns.append(Turn(role="caller", text=text, start=start, end=end))
-            return end
-
-        async def get_segment():
-            next_segment = asyncio.create_task(listener.segments.get())
-            end_call = asyncio.create_task(gone.wait())
-            try:
-                await asyncio.wait({next_segment, end_call}, return_when=asyncio.FIRST_COMPLETED)
-                if next_segment.done():
-                    return next_segment.result()
-                raise ConnectionError("agent disconnected")
-            finally:
-                for task in (next_segment, end_call):
-                    task.cancel()
-                await asyncio.gather(next_segment, end_call, return_exceptions=True)
+            return start, end
 
         async def ask(extra=()):
             reply = await retry_rate_limit(
@@ -216,7 +269,7 @@ async def play_call(call: Call):
         interruption_frames = (
             await frames_for(interruption) if profile.condition == "barge-in" else []
         )
-        caller_end = None
+        caller_start = caller_end = None
         try:
             for turn_no in range(profile.max_turns + 1):
                 if turn_no == 1 and interruption_frames:
@@ -226,9 +279,17 @@ async def play_call(call: Call):
                     call.audio_events.append(("caller_barge_in_start", interrupted_at))
                     await speak(interruption, interruption_frames)
                     messages.append({"role": "assistant", "content": interruption})
-                start, end, frames = await get_segment()
-                if caller_end is not None and start >= caller_end:
-                    call.latency_ms.append((start - caller_end) * 1000)
+                segments = await collect_turn(listener.segments, lambda: agent_state["value"], gone)
+                if not segments:
+                    raise ConnectionError("no agent audio")
+                first_after = next(
+                    (s for s in segments if caller_start is None or s[0] >= caller_start), None
+                )
+                if first_after is not None:
+                    record_reply_gap(call, first_after[0], caller_start, caller_end)
+                start = segments[0][0]
+                end = segments[-1][1]
+                frames = [frame for segment in segments for frame in segment[2]]
                 if turn_no == 1 and interruption_frames and end >= interrupted_at:
                     call.barge_in_ms.append((end - interrupted_at) * 1000)
                 heard = await stt.recognize(frames)
@@ -263,7 +324,7 @@ async def play_call(call: Call):
                 if not frames:
                     raise ValueError("caller synthesis produced no audio")
                 listener.started.clear()
-                caller_end = await speak(line, frames)
+                caller_start, caller_end = await speak(line, frames)
         finally:
             for reader in readers:
                 reader.cancel()

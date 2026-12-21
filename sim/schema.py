@@ -84,6 +84,8 @@ class Call(BaseModel):
     # Snapshot of tool results for the expected synthetic identity, read directly from Postgres.
     reference: dict[str, str] = Field(default_factory=dict)
     latency_ms: list[float] = Field(default_factory=list)
+    # Replies that began before the caller's audio ended. Counted, kept out of latency_ms.
+    early_replies: int = Field(default=0, ge=0)
     barge_in_ms: list[float] = Field(default_factory=list)
     audio_events: list[tuple[str, float]] = Field(default_factory=list)
     elapsed_seconds: float = Field(default=0, ge=0)

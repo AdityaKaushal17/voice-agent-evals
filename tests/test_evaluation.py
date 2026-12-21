@@ -22,7 +22,7 @@ from scoring.gate import failures
 from scoring.judge import Verdict
 from scoring.rules import amounts, check, dates
 from sim.audio import mix_noise
-from sim.caller import caller_line, reference_for
+from sim.caller import caller_line, record_reply_gap, reference_for
 from sim.run import run
 from sim.schema import Call, Event, Turn, full_transcript, personas, write_json
 
@@ -63,6 +63,69 @@ def evidence():
         outcome="complete",
         latency_ms=[300],
     )
+
+
+def test_an_early_reply_is_counted_and_kept_out_of_latency():
+    """An agent that starts inside the caller's line is an early reply, not a latency.
+
+    The `start >= caller_end` guard drops it silently today; it must be counted instead, and
+    kept out of the latency distribution.
+    """
+    call = evidence()
+    call.latency_ms = []
+    record_reply_gap(call, started_at=6.5, caller_start=6.0, caller_end=7.0)
+    assert call.latency_ms == []
+    assert call.early_replies == 1
+
+
+def test_a_late_reply_is_latency_and_not_early():
+    call = evidence()
+    call.latency_ms = []
+    record_reply_gap(call, started_at=8.5, caller_start=6.0, caller_end=7.0)
+    assert call.latency_ms == [1500.0]
+    assert call.early_replies == 0
+
+
+def test_a_segment_queued_from_an_earlier_turn_is_neither_early_nor_latency():
+    """get_segment() can return stale audio queued before this caller line began."""
+    call = evidence()
+    call.latency_ms = []
+    record_reply_gap(call, started_at=4.0, caller_start=6.0, caller_end=7.0)
+    assert call.latency_ms == []
+    assert call.early_replies == 0
+
+
+def test_no_caller_line_records_nothing():
+    call = evidence()
+    record_reply_gap(call, started_at=5.0, caller_start=None, caller_end=None)
+    assert call.latency_ms == [300]
+    assert call.early_replies == 0
+
+
+def test_a_two_part_answer_with_a_one_second_gap_stays_one_turn():
+    from sim.caller import collect_turn
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        segments = asyncio.Queue()
+        disconnected = asyncio.Event()
+        state = {"value": "speaking"}
+        first = (0.0, 0.5, ["a"])
+        second = (1.5, 2.0, ["b"])  # a second part after a 1 s gap of silence
+        segments.put_nowait(first)
+
+        def deliver_second():
+            segments.put_nowait(second)
+            state["value"] = "listening"
+
+        loop.call_later(1.0, deliver_second)
+        collected = await collect_turn(
+            segments, lambda: state["value"], disconnected, quiet=0.2, timeout=5.0
+        )
+        return collected, first, second
+
+    collected, first, second = asyncio.run(scenario())
+    assert collected == [first, second]  # joined into one turn; nothing discarded
 
 
 def test_suite_and_schema():
