@@ -4,6 +4,12 @@ An EMI helpline answers questions about 40 synthetic loan customers. A second vo
 
 **Release status:** the worker, evaluator, reporting pipeline and browser pilot are implemented. The agent is deployed to LiveKit Cloud (us-east, agent name `emi-agent`) as of 2026-12-05. That build is from commit `30889f6`, before the browser-pilot worker changes; redeploy to pick them up. Phone number: not attached. LiveKit's number costs $1/month + $0.01/min on this account, which breaks the $0 rule. Test via the [LiveKit Agents Playground](https://agents-playground.livekit.io) or the Day 5 browser call link. The measured scorecard and external tester calls still need live verification.
 
+**Latest release test (measured 2026-12-21):** in 10 scripted live runs (5 at each of 2.5 s and
+1.5 s `AGENT_MAX_ENDPOINTING_DELAY`), the agent ended the caller's turn before the line finished
+in 10/10, at about the same point (~5.6–6.6 s from line start) in both arms, so maximum delay
+did not decide it; the cause is not yet known (verdict INCONCLUSIVE). The full scorecard is
+still pending.
+
 [![CI](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml)
 
 ## Architecture
@@ -254,18 +260,25 @@ The first command writes the six call records and their judge cache under `runs/
 
 Scorecard totals: `premature_commits=2`, `talk_overs=2`, `inconclusive_lines=1`, `timing_calls=5`,
 `timing_unavailable_calls=1`. The one-second-pause case shows **one premature commit and zero
-talk-overs**. Timing is the attacker-facing caller's **send window** (sender-side): it cannot
+talk-overs**. Timing is the caller's **send window** (sender-side): it cannot
 establish when the worker received the final audio frame. The rendered report is at
 `runs/offline-demo/site/index.html`; `runs/` and its judge cache stay gitignored.
 
-### Live command (pending, spends quota)
+### Live command we ran (a local worker, not deployed)
+
+Run a local worker, then the scripted caller against it (one worker at a time; rerun with
+`AGENT_MAX_ENDPOINTING_DELAY=1.5` for the other arm):
 
 ```bash
-SIM_SCRIPTED_TURNS='[{"parts":[["My last four are 1563",1000],["and my date of birth is 13 November 1955",0]]}]' \
-  uv run python -m sim.run --personas next-emi --run-id scripted-1 --max-minutes 5
+AGENT_MAX_ENDPOINTING_DELAY=2.5 AGENT_LLM_FALLBACK_MODEL="" \
+  uv run python -m agent.worker start
+
+SIM_LLM_MODEL=qwen/qwen3.8-27b LIVEKIT_AGENT_NAME=emi-local \
+SIM_SCRIPTED_TURNS='[{"parts":[["My last four are 1563 and my date of birth is 13 November",2000],["1955",0]]}]' \
+  uv run python -m sim.run --personas next-emi --run-id <run-id> --max-minutes 5
 ```
 
-A live run needs the worker deployed with the clock-probe echo and a bounded cross-host offset.
+The local worker publishes the clock-probe echo used for the offset bound.
 
 ### Release test result — measured 2026-12-21
 
