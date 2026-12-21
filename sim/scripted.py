@@ -15,6 +15,7 @@ The cases cover the ways turn-taking can go wrong for a faster end-of-turn delay
 - line_end_boundary: the commit lands exactly on line_end, which is outside the half-open span.
 """
 
+import asyncio
 import json
 from dataclasses import dataclass
 
@@ -184,9 +185,12 @@ async def run_scripted_turn(*, sender, clock, turn, synthesise, trail, sample_ra
     the remote worker heard the audio. Anything the network or the far-end jitter buffer adds
     after the last frame leaves the sender is not in this span.
     """
+    # Synthesize every part first so the span excludes TTS time and each scripted pause is
+    # exactly as long as specified (no synthesis gap counted as silence).
+    synthesized = [(await synthesise(text), pause_ms) for text, pause_ms in turn.parts]
     start = clock()
-    for text, pause_ms in turn.parts:
-        for frame in await synthesise(text):
+    for frames, pause_ms in synthesized:
+        for frame in frames:
             await sender.capture_frame(frame)
         for frame in silence_frames(pause_ms, sample_rate=sample_rate):
             await sender.capture_frame(frame)
@@ -194,6 +198,27 @@ async def run_scripted_turn(*, sender, clock, turn, synthesise, trail, sample_ra
     end = clock()
     record_span(trail, start, end)
     return start, end
+
+
+async def wait_until_listening(agent_state, disconnected, *, started=None, timeout=20.0):
+    """Wait for the greeting to have begun and the agent to be listening before we speak.
+
+    Speaking before the greeting finishes loses the caller's audio. If `started` is given (the
+    Listener's first-agent-audio event), wait for the greeting to begin, then poll until the
+    agent returns to "listening". Raises ConnectionError on disconnect or TimeoutError on timeout.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    if started is not None:
+        await asyncio.wait_for(started.wait(), timeout)
+    while True:
+        if disconnected.is_set():
+            raise ConnectionError("agent disconnected before it was listening")
+        if agent_state() == "listening":
+            return
+        if loop.time() >= deadline:
+            raise TimeoutError("agent did not reach listening")
+        await asyncio.sleep(0.05)
 
 
 def probe_bounds(probes, *, drift_ppm: float = 50.0, call_seconds: float = 0.0):
@@ -289,20 +314,27 @@ async def play_scripted_call(
     synthesise,
     trail,
     sample_rate: int = 16000,
+    ready=None,
+    on_turn=None,
     drift_ppm: float = 50.0,
     max_uncertainty_ms: float = 100.0,
 ) -> dict:
-    """Drive a scripted call: probe the clock, send each turn, then judge from the worker events.
+    """Drive a scripted call: wait until the agent is ready, probe, send each turn, then judge.
 
-    transport.probe() returns timestamped round trips; transport.commits are the worker's
-    caller_turn_committed times (worker clock) and transport.agent_audio_starts are the agent's
-    audio starts the caller heard (simulator clock). Each commit is paired to the line whose span
-    contains its mapped midpoint.
+    `ready()` is awaited before the first turn (e.g. wait for the greeting). `on_turn(turn,
+    start, end)` is awaited after each turn so the caller can collect and record the agent's
+    reply. transport.probe() returns timestamped round trips; transport.commits are the
+    worker's caller_turn_committed times (worker clock) and transport.agent_audio_starts are
+    the agent's audio starts the caller heard (simulator clock). Each commit is paired to the
+    line whose span contains its mapped midpoint.
     """
+    if ready is not None:
+        await ready()
     probes = list(await transport.probe())
     call_start = clock()
-    spans = [
-        await run_scripted_turn(
+    spans = []
+    for turn in turns:
+        start, end = await run_scripted_turn(
             sender=sender,
             clock=clock,
             turn=turn,
@@ -310,8 +342,9 @@ async def play_scripted_call(
             trail=trail,
             sample_rate=sample_rate,
         )
-        for turn in turns
-    ]
+        spans.append((start, end))
+        if on_turn is not None:
+            await on_turn(turn, start, end)
     call_seconds = clock() - call_start
     probes += list(await transport.probe())
     bounds = probe_bounds(probes, call_seconds=call_seconds)

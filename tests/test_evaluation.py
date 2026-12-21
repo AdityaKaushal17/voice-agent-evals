@@ -462,6 +462,168 @@ def test_summarize_timing_counts_once_per_line_and_keeps_unavailable_distinct():
     }
 
 
+def test_wait_until_listening_returns_once_the_agent_is_listening():
+    from sim.scripted import wait_until_listening
+
+    async def scenario():
+        state = {"value": "speaking"}
+        disconnected = asyncio.Event()
+        started = asyncio.Event()
+        started.set()
+
+        async def flip():
+            await asyncio.sleep(0.05)
+            state["value"] = "listening"
+
+        asyncio.get_running_loop().create_task(flip())
+        await wait_until_listening(
+            lambda: state["value"], disconnected, started=started, timeout=2.0
+        )
+        return state["value"]
+
+    assert asyncio.run(scenario()) == "listening"
+
+
+def test_wait_until_listening_raises_when_the_agent_disconnects():
+    from sim.scripted import wait_until_listening
+
+    async def scenario():
+        disconnected = asyncio.Event()
+        disconnected.set()
+        await wait_until_listening(lambda: "speaking", disconnected, timeout=1.0)
+
+    with pytest.raises(ConnectionError):
+        asyncio.run(scenario())
+
+
+def test_play_scripted_call_waits_ready_then_runs_one_turn_callback_each_turn():
+    from sim.scripted import ScriptedTurn, play_scripted_call, silence_frames
+
+    order, seen = [], []
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 100.0
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            order.append("send")
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(1000))
+
+    async def ready():
+        order.append("ready")
+
+    async def on_turn(turn, start, end):
+        seen.append((start, end))
+
+    class Transport:
+        async def probe(self):
+            return []
+
+        @property
+        def commits(self):
+            return []
+
+        @property
+        def agent_audio_starts(self):
+            return []
+
+    turns = [ScriptedTurn(parts=(("a", 0),)), ScriptedTurn(parts=(("b", 0),))]
+    asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=Transport(),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=[],
+            ready=ready,
+            on_turn=on_turn,
+        )
+    )
+    assert order[0] == "ready"  # ready() runs before any audio is sent
+    assert len(seen) == 2  # one on_turn per turn
+
+
+def test_early_caller_turn_end_in_the_pause_is_one_premature_commit():
+    """The whole scripted line, pause included, is one turn; a commit inside it is premature."""
+    from sim.scripted import Probe, ScriptedTurn, play_scripted_call, silence_frames
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 100.0
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(2000))
+
+    class Transport:
+        async def probe(self):
+            return [
+                Probe(
+                    send_wall=0.0,
+                    send_mono=0.0,
+                    recv_wall=0.1,
+                    recv_mono=0.1,
+                    worker_recv=5.020,
+                    worker_send=5.040,
+                )
+            ]
+
+        @property
+        def commits(self):
+            return [102.5 + 5.0]  # worker committed at sim 102.5, inside the 1 s pause
+
+        @property
+        def agent_audio_starts(self):
+            return []
+
+    turns = [ScriptedTurn(parts=(("My last four are 1563", 1000),))]  # 2 s speech + 1 s pause
+    result = asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=Transport(),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=[],
+        )
+    )
+    evidence = result["evidence"]
+    assert len(evidence) == 1  # speech + pause is a single turn
+    assert evidence[0]["line_end"] - evidence[0]["line_start"] == pytest.approx(3.0)
+    assert evidence[0]["premature_commit"] is True
+    assert evidence[0]["talk_over"] is False
+
+
 def test_suite_and_schema():
     assert Counter(p.category for p in personas()) == {"normal": 8, "robustness": 6, "boundary": 11}
     assert Counter(p.category for p in personas("smoke")) == {

@@ -25,7 +25,7 @@ from db.seed import generate
 from sim.access import room_access
 from sim.audio import Listener, mix_noise
 from sim.schema import Call, Event, Turn
-from sim.scripted import Probe, play_scripted_call, turns_from_env
+from sim.scripted import Probe, play_scripted_call, turns_from_env, wait_until_listening
 
 DONE = re.compile(r"\[\s*done\s*\]", re.IGNORECASE)
 SPEAKABLE = re.compile(r"[^\W_]")  # a letter or digit in any script
@@ -342,6 +342,32 @@ async def play_call(call: Call):
         )
         scripted = turns_from_env(os.environ.get("SIM_SCRIPTED_TURNS"))
         if scripted:
+
+            async def ready():
+                # Wait for the greeting to start and the agent to be listening before speaking,
+                # so the caller's scripted line is not sent into the greeting.
+                await wait_until_listening(
+                    lambda: agent_state["value"], gone, started=listener.started
+                )
+
+            async def on_turn(turn, start, end):
+                # Record the caller's turn, then collect and record the agent's reply.
+                text = " ".join(part for part, _ in turn.parts)
+                call.turns.append(Turn(role="caller", text=text, start=start, end=end))
+                segments = await collect_turn(listener.segments, lambda: agent_state["value"], gone)
+                if segments:
+                    frames = [frame for seg in segments for frame in seg[2]]
+                    heard = await stt.recognize(frames)
+                    heard_text = heard.alternatives[0].text if heard.alternatives else ""
+                    call.turns.append(
+                        Turn(
+                            role="agent",
+                            text=heard_text,
+                            start=segments[0][0],
+                            end=segments[-1][1],
+                        )
+                    )
+
             result = await play_scripted_call(
                 scripted,
                 transport=transport,
@@ -350,6 +376,8 @@ async def play_call(call: Call):
                 synthesise=frames_for,
                 trail=call.audio_events,
                 sample_rate=tts.sample_rate,
+                ready=ready,
+                on_turn=on_turn,
             )
             call.timing = result["evidence"]
             call.outcome = "complete"
