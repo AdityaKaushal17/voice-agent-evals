@@ -231,7 +231,8 @@ The runner measures response latency from caller playout completion to the first
 
 **Simulated, not live.** The demo below builds six synthetic call records and scores them with
 no network: the judge cache is pre-seeded, so `scoring.aggregate` never calls Groq. It shows the
-turn-timing plumbing; live verification is still pending (see the live command at the end).
+turn-timing plumbing; the offline fixtures below are simulated. A measured live release-test
+result follows the live command.
 
 ```bash
 uv run python -m scoring.offline_demo runs/offline-demo
@@ -264,8 +265,37 @@ SIM_SCRIPTED_TURNS='[{"parts":[["My last four are 1563",1000],["and my date of b
   uv run python -m sim.run --personas next-emi --run-id scripted-1 --max-minutes 5
 ```
 
-A live run needs the worker deployed with the clock-probe echo and a bounded cross-host offset;
-until that is verified on live audio, treat every timing figure above as simulated.
+A live run needs the worker deployed with the clock-probe echo and a bounded cross-host offset.
+
+### Release test result — measured 2026-12-21
+
+Rule, written before the run (`docs/release-test-plan.md`): HOLD if the 1.5 s arm ends the
+caller's turn early in 3+ of 5 runs and 2.5 s in 1 or fewer; SHIP if both are 1 or fewer; else
+INCONCLUSIVE. "Ends the turn early" = a definite `premature_commit` for the scripted line (a
+2 s pause inside the date of birth; the whole line, pause included, is one turn).
+
+10 live calls (5 at each `AGENT_MAX_ENDPOINTING_DELAY`, alternating, one worker at a time;
+`LIVEKIT_AGENT_NAME=emi-local`, `AGENT_LLM_FALLBACK_MODEL=""`, `SIM_LLM_MODEL=qwen/qwen3.8-27b`).
+Timing was definite in all 10 (clock-map uncertainty 36–39 ms).
+
+| Arm | Early turn ends (premature_commit) | Talk-overs |
+|---|---:|---:|
+| 2.5 s | 5/5 | 2/5 |
+| 1.5 s | 5/5 | 1/5 |
+
+**Verdict: INCONCLUSIVE.** The agent ended the caller's turn before the line finished in
+**10/10 runs**, at about the same point (~5.6–6.6 s from line start) at both 2.5 s and 1.5 s.
+So the max end-of-turn delay did not decide it. The cause is not yet known.
+
+Per-part timing is **not measured**. The saved runs kept only the whole-line send window
+(`scripted_line_start`/`scripted_line_end`) and the worker's commit, not the boundary between
+the two date-of-birth parts, so the silence between the two parts and the time from the end of
+part 1 to the turn ending cannot be recovered from these 10 runs. The scripted pause between
+the parts was 2000 ms by construction, not timed at runtime.
+
+Limits and scope: free plan; 12 live calls this session (2 validation + 10 arms). Judge /
+task-success, response latency, and audio clips are **not measured** (no clips were retained).
+The offline fixture figures above remain simulated.
 
 ## Enable CI calls and publish
 
