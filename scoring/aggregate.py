@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 from scoring.judge import judge
 from scoring.rules import check, percentile
+from scoring.timing import summarize_timing
 from sim.schema import Call, write_json
 
 
@@ -62,6 +63,7 @@ async def aggregate(folder, evaluate=judge):
                     )
                 ),
                 "elapsed_seconds": call.elapsed_seconds,
+                "timing": summarize_timing(call),
                 "reasons": verdict.reasons if verdict else [],
                 "excerpt": (
                     evidence_excerpt
@@ -78,6 +80,7 @@ async def aggregate(folder, evaluate=judge):
     # Not gated: how often the caller's transcript got a figure wrong. None when no call had
     # agent text to compare against.
     mismatches = [r["stt_mismatch"] for r in rows if r["stt_mismatch"] is not None]
+    timing_rows = [r["timing"] for r in rows if r["timing"] is not None]
     metrics = {
         "calls": count,
         "compliance_violations": sum(r["compliance"] for r in rows),
@@ -92,6 +95,17 @@ async def aggregate(folder, evaluate=judge):
         "barge_in_p95_ms": percentile(interruptions, 0.95),
         "elapsed_minutes": sum(r["elapsed_seconds"] for r in rows) / 60,
         "stt_mismatch": sum(mismatches) if mismatches else None,
+        # Turn-timing: confirmed signals summed over the calls that recorded evidence. None when
+        # no call had timing evidence (unavailable), kept distinct from a measured 0.
+        "premature_commits": (
+            sum(t["premature_commits"] for t in timing_rows) if timing_rows else None
+        ),
+        "talk_overs": sum(t["talk_overs"] for t in timing_rows) if timing_rows else None,
+        "inconclusive_lines": (
+            sum(t["inconclusive_lines"] for t in timing_rows) if timing_rows else None
+        ),
+        "timing_calls": len(timing_rows),
+        "timing_unavailable_calls": count - len(timing_rows),
     }
     groups = {}
     for r in rows:

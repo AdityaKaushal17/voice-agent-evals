@@ -440,6 +440,28 @@ def test_scripted_evidence_is_saved_in_the_call_json(tmp_path):
     assert verdict["span_source"] == "caller_sender"
 
 
+def test_summarize_timing_counts_once_per_line_and_keeps_unavailable_distinct():
+    from scoring.timing import summarize_timing
+
+    # Legacy record with no evidence: unavailable (None), not a measured zero.
+    assert summarize_timing(SimpleNamespace(timing=[])) is None
+    # A duplicated entry for the same line span is collapsed, so each signal counts once.
+    line = {
+        "line_start": 1.0,
+        "line_end": 2.0,
+        "premature_commit": True,
+        "talk_over": True,
+        "inconclusive": False,
+    }
+    summary = summarize_timing(SimpleNamespace(timing=[line, dict(line)]))
+    assert summary == {
+        "premature_commits": 1,
+        "talk_overs": 1,
+        "inconclusive_lines": 0,
+        "lines": 1,
+    }
+
+
 def test_suite_and_schema():
     assert Counter(p.category for p in personas()) == {"normal": 8, "robustness": 6, "boundary": 11}
     assert Counter(p.category for p in personas("smoke")) == {

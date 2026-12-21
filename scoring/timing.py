@@ -103,3 +103,27 @@ def judge_line_mapped(
         result["inconclusive"] = True
         result["reason"] = result["reason"] or "agent audio interval straddles a line boundary"
     return result
+
+
+def summarize_timing(call) -> dict | None:
+    """Per-call turn-timing counts, or None when the call recorded no timing evidence.
+
+    One judgment per line: a repeat for the same line span is collapsed, so each signal is
+    counted at most once per line. None (no evidence, e.g. a legacy record) is kept distinct
+    from a measured 0.
+    """
+    entries = getattr(call, "timing", None)
+    if not entries:
+        return None
+    lines: dict = {}
+    for index, entry in enumerate(entries):
+        key = (entry.get("line_start"), entry.get("line_end"))
+        if key == (None, None):
+            key = ("unspanned", index)
+        lines[key] = entry
+    return {
+        "premature_commits": sum(1 for e in lines.values() if e.get("premature_commit") is True),
+        "talk_overs": sum(1 for e in lines.values() if e.get("talk_over") is True),
+        "inconclusive_lines": sum(1 for e in lines.values() if e.get("inconclusive") is True),
+        "lines": len(lines),
+    }
