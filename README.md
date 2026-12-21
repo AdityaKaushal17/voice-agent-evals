@@ -266,11 +266,15 @@ establish when the worker received the final audio frame. The rendered report is
 
 ### Live command we ran (a local worker, not deployed)
 
-Run a local worker, then the scripted caller against it (one worker at a time; rerun with
-`AGENT_MAX_ENDPOINTING_DELAY=1.5` for the other arm):
+Run a local worker with `agent.worker start` (that is the mode the 10 measured runs used, not
+`dev`), then the scripted caller against it (one worker at a time; rerun with
+`AGENT_MAX_ENDPOINTING_DELAY=1.5` for the other arm). Locally the SDK resolves the turn detector
+to **`turn-detector-v1-mini`** (it uses the hosted **`turn-detector-v1`** only when running on
+LiveKit Cloud or in `dev` mode), so the 10 runs used `v1-mini` while the deployed agent uses
+`v1`:
 
 ```bash
-AGENT_MAX_ENDPOINTING_DELAY=2.5 AGENT_LLM_FALLBACK_MODEL="" \
+LIVEKIT_AGENT_NAME=emi-local AGENT_MAX_ENDPOINTING_DELAY=2.5 AGENT_LLM_FALLBACK_MODEL="" \
   uv run python -m agent.worker start
 
 SIM_LLM_MODEL=qwen/qwen3.8-27b LIVEKIT_AGENT_NAME=emi-local \
