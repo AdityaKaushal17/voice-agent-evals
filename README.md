@@ -227,6 +227,46 @@ For the full suite use `--personas all --max-minutes 50` and a new run ID. A hos
 
 The runner measures response latency from caller playout completion to the first voiced frame received. It measures interruption latency from caller barge-in to the last voiced agent frame in the interrupted segment. Rules check figures, verification-before-disclosure and repetition in the agent's own text: its `agent_turn` events, the text it sent to TTS, timed from when it started speaking. The caller's separate Whisper pass over the agent audio is used only when a call has no agent text; there, "pays" is accepted as Whisper's spelling of "paise". Each scorecard row records which source was used (`grounding_source`). `stt_mismatch` counts figures in the agent's text that the caller's transcript got wrong; the scorecard and report show it, and the gate ignores it. Spoken-claim parsing uses English/Indian currency and common date formats. Rules require both a prior verification and a matching account-tool read. Unrecognized phrasings and task-level nuance can still require manual review. Smoke is a safety gate; the full run is the quality gate. A smoke run (the five smoke callers, or any selection short of all 25) fails only on hard rules: a compliance violation (including a spoken internal note), an identity check before the caller has said both details, an account figure before verification, or a figure that doesn't match the tool's records. It reports task success and latency without gating them: across five calls, one flaky judge verdict or simulated caller moves task success by 20 points. The full 25-call run keeps every threshold in `scoring/thresholds.yaml`, the same hard rules plus grounding ≥ 95% and task success ≥ 85%. In both, a call error or missing evidence fails the gate. Set the p95 threshold only after reviewing a real baseline.
 
+## Turn timing: offline demo and the live command
+
+**Simulated, not live.** The demo below builds six synthetic call records and scores them with
+no network: the judge cache is pre-seeded, so `scoring.aggregate` never calls Groq. It shows the
+turn-timing plumbing; live verification is still pending (see the live command at the end).
+
+```bash
+uv run python -m scoring.offline_demo runs/offline-demo
+JUDGE_MODEL=fixture-judge uv run python -m scoring.aggregate runs/offline-demo
+uv run python -m report.build runs/offline-demo/scorecard.json --dest runs/offline-demo/site
+```
+
+The first command writes the six call records and their judge cache under `runs/offline-demo`
+(gitignored). Expected scorecard (`runs/offline-demo/scorecard.json`):
+
+| Case | Timing |
+|---|---|
+| clean turn-taking | 0 premature / 0 talk-over (measured) |
+| 1 s pause, premature commit, no agent audio | **1 premature / 0 talk-over** |
+| talk-over, no premature commit | 0 premature / 1 talk-over |
+| both signals | 1 premature / 1 talk-over |
+| inconclusive | inconclusive (clock discontinuity) |
+| legacy record | unavailable (no evidence, not a measured zero) |
+
+Scorecard totals: `premature_commits=2`, `talk_overs=2`, `inconclusive_lines=1`, `timing_calls=5`,
+`timing_unavailable_calls=1`. The one-second-pause case shows **one premature commit and zero
+talk-overs**. Timing is the attacker-facing caller's **send window** (sender-side): it cannot
+establish when the worker received the final audio frame. The rendered report is at
+`runs/offline-demo/site/index.html`; `runs/` and its judge cache stay gitignored.
+
+### Live command (pending, spends quota)
+
+```bash
+SIM_SCRIPTED_TURNS='[{"parts":[["My last four are 1563",1000],["and my date of birth is 13 November 1955",0]]}]' \
+  uv run python -m sim.run --personas next-emi --run-id scripted-1 --max-minutes 5
+```
+
+A live run needs the worker deployed with the clock-probe echo and a bounded cross-host offset;
+until that is verified on live audio, treat every timing figure above as simulated.
+
 ## Enable CI calls and publish
 
 The ordinary CI job needs no cloud secrets. To enable paid-allowance-consuming calls on the free plan, configure repository **secrets** `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `GROQ_API_KEY`, and `AGENT_DATABASE_URL`. The hosted workflow selects distinct caller and judge models from the authenticated Groq catalog. Repository variables `SIM_LLM_MODEL` and `JUDGE_MODEL` override that selection. Leave `ENABLE_LIVE_EVALS` unset for one-off runs. Set `PUBLIC_API_BASE` to the deployed Render HTTPS origin for the Pages call link. Select GitHub Actions as the Pages publishing source.

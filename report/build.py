@@ -64,6 +64,24 @@ def build(card, dest, real=None):
         ]
         if key in metrics
     )
+
+    def timing_value(value):
+        """Measured zero prints 0; no evidence at all is unavailable, not a zero."""
+        return "Unavailable" if value is None else f"{value:,.0f}"
+
+    if "premature_commits" in metrics:
+        tiles += "".join(
+            f"<article>{label}<strong>{timing_value(metrics[key])}</strong></article>"
+            for label, key in [
+                ("Premature commits", "premature_commits"),
+                ("Talk-overs", "talk_overs"),
+                ("Inconclusive timing", "inconclusive_lines"),
+            ]
+        )
+        tiles += (
+            "<article>Calls with timing<strong>"
+            f"{metrics.get('timing_calls', 0)}/{metrics['calls']}</strong></article>"
+        )
     sources = {"agent_text": "agent text", "caller_stt": "caller STT"}
 
     def mismatch_cell(r):
@@ -72,11 +90,20 @@ def build(card, dest, real=None):
         listed = ", ".join(r.get("stt_mismatches", []))
         return f"{r['stt_mismatch']}" + (f" ({h(listed)})" if listed else "")
 
+    def timing_cell(r):
+        timing = r.get("timing")
+        if timing is None:
+            return "unavailable"
+        text = f"{timing['premature_commits']} premature / {timing['talk_overs']} talk-over"
+        if timing["inconclusive_lines"]:
+            text += f" / {timing['inconclusive_lines']} inconclusive"
+        return text
+
     rows = "".join(
         f"<tr><td>{h(r['id'])}</td><td>{h(r['category'])}</td><td>"
         + ("Pass" if r["success"] else "Fail")
         + f"</td><td>{h(sources.get(r.get('grounding_source'), 'n/a'))}</td>"
-        + f"<td>{mismatch_cell(r)}</td></tr>"
+        + f"<td>{mismatch_cell(r)}</td><td>{h(timing_cell(r))}</td></tr>"
         for r in card["rows"]
     )
     issues = "".join(
@@ -92,10 +119,15 @@ def build(card, dest, real=None):
         f"<h1>EMI voice evals</h1><p>{h(card['created_at'])} · {h(run_id)}</p>"
         f"<section>{tiles}</section><p><small>{h(', '.join(models))}</small></p>"
         f"<h2>Caller scenarios</h2><div class='scroll'><table><tr><th>Persona</th><th>Suite</th>"
-        f"<th>Result</th><th>Figures checked in</th><th>STT figure mismatches</th></tr>"
+        f"<th>Result</th><th>Figures checked in</th><th>STT figure mismatches</th>"
+        f"<th>Timing (caller send window)</th></tr>"
         f"{rows}</table></div><p><small>Figures are checked in the agent's own text; the "
         f"caller's speech-to-text is the fallback when that is missing. STT figure mismatches "
-        f"are figures the caller's transcript got wrong; they are reported, not gated.</small>"
+        f"are figures the caller's transcript got wrong; they are reported, not gated. Timing is "
+        f"the caller's send window (sender-side): it cannot establish when the worker received "
+        f"the final audio frame. A line with no evidence reads 'unavailable' (not a measured "
+        f"zero); a measured zero reads '0 premature / 0 talk-over', and inconclusive timing is "
+        f"counted per line in the tile above.</small>"
         f"</p><h2>Failures</h2>"
         f"{issues or '<p>None recorded.</p>'}"
         "<h2>Real users</h2>"
