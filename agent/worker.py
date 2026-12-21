@@ -41,7 +41,14 @@ from livekit.plugins import groq
 from agent.db import EmiRepository
 from agent.normalize import speak_amounts
 from agent.prompt import GREETING, SYSTEM_PROMPT
-from agent.session_state import AGENT_TURN, EVAL_TOPIC, SESSION_START, EvalEvent, SessionState
+from agent.session_state import (
+    AGENT_TURN,
+    CALLER_TURN_COMMITTED,
+    EVAL_TOPIC,
+    SESSION_START,
+    EvalEvent,
+    SessionState,
+)
 from agent.tools import EmiTools, build_function_tools
 from sim.real_users import BrowserRecording
 
@@ -237,13 +244,16 @@ def caller_turn_recorder(state: SessionState) -> Callable[[ConversationItemAdded
     """conversation_item_added handler: keep each caller turn, as the worker transcribed it.
 
     The caller's message is committed before the reply's tools run, so verify_identity sees
-    everything said up to the turn it answers. Kept in memory only, never emitted.
+    everything said up to the turn it answers. The text is kept in memory only; the commit
+    itself is emitted as a timestamp-only event, so the scorer can tell whether the worker
+    ended the caller's turn before the caller had finished speaking.
     """
 
     def on_item(ev: ConversationItemAddedEvent) -> None:
         item = ev.item
         if getattr(item, "type", None) == "message" and item.role == "user" and item.text_content:
             state.caller_turns.append(item.text_content)
+            state.emit(CALLER_TURN_COMMITTED, "caller")
 
     return on_item
 
