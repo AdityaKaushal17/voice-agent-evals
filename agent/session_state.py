@@ -17,12 +17,14 @@ from typing import Any
 
 MAX_VERIFICATION_ATTEMPTS = 3
 EVAL_TOPIC = "eval.events"
+PROBE_TOPIC = "clock.probe"  # timestamp round trips that bound the worker-to-simulator offset
 
 # Event types
 TOOL_CALL = "tool_call"  # one per tool invocation, whatever the outcome
 GATE_BLOCKED = "gate_blocked"  # an account tool was called before verification
 VERIFICATION = "verification"  # outcome of verify_identity
 AGENT_TURN = "agent_turn"  # what the agent said
+CALLER_TURN_COMMITTED = "caller_turn_committed"  # the worker ended the caller's turn (no text)
 SESSION_START = "session_start"  # model names for the call log
 
 logger = logging.getLogger("emi-agent")

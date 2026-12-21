@@ -18,7 +18,9 @@ def room_access(source: str) -> dict[str, str]:
             api.VideoGrants(
                 room_join=True,
                 room=room,
-                can_publish_data=False,
+                # The scripted simulator sends clock probes over the data channel; browser users
+                # (real_user) stay publish-data-blocked.
+                can_publish_data=source == "sim",
                 can_publish_sources=["microphone"],
             )
         )

@@ -10,7 +10,14 @@ from livekit.agents.llm import ChatMessage
 from livekit.plugins import groq
 
 from agent import worker
-from agent.session_state import AGENT_TURN, EVAL_TOPIC, TOOL_CALL, EvalEvent, SessionState
+from agent.session_state import (
+    AGENT_TURN,
+    CALLER_TURN_COMMITTED,
+    EVAL_TOPIC,
+    TOOL_CALL,
+    EvalEvent,
+    SessionState,
+)
 
 DB = {"AGENT_DATABASE_URL": "postgresql://agent_ro.ref:not-a-real-password@db.example:5432/x"}
 
@@ -180,14 +187,19 @@ def test_agent_turns_become_eval_events():
     ]
 
 
-def test_caller_turns_are_kept_for_verification_but_never_emitted():
+def test_caller_turn_commit_is_emitted_as_a_timestamp_only_event():
+    """The worker records when it ends the caller's turn, without the caller's text."""
     state = SessionState()
     on_item = worker.caller_turn_recorder(state)
     on_item(ConversationItemAddedEvent(item=ChatMessage(role="user", content=["4394, 20/12/1978"])))
     on_item(ConversationItemAddedEvent(item=ChatMessage(role="assistant", content=["Thanks."])))
     on_item(ConversationItemAddedEvent(item=ChatMessage(role="user", content=[""])))
+    # Kept verbatim for verification, but the emitted event carries no caller text.
     assert state.caller_turns == ["4394, 20/12/1978"]
-    assert state.events == [] and "4394" not in repr(state)
+    assert [(e.type, e.name, e.args_redacted, e.result_summary) for e in state.events] == [
+        (CALLER_TURN_COMMITTED, "caller", {}, ""),
+    ]
+    assert "4394" not in repr(state.events)  # never leaked into the event log
 
 
 class _Participant:

@@ -22,7 +22,7 @@ from scoring.gate import failures
 from scoring.judge import Verdict
 from scoring.rules import amounts, check, dates
 from sim.audio import mix_noise
-from sim.caller import caller_line, reference_for
+from sim.caller import caller_line, record_reply_gap, reference_for
 from sim.run import run
 from sim.schema import Call, Event, Turn, full_transcript, personas, write_json
 
@@ -63,6 +63,603 @@ def evidence():
         outcome="complete",
         latency_ms=[300],
     )
+
+
+def test_an_early_reply_is_counted_and_kept_out_of_latency():
+    """An agent that starts inside the caller's line is an early reply, not a latency.
+
+    The `start >= caller_end` guard drops it silently today; it must be counted instead, and
+    kept out of the latency distribution.
+    """
+    call = evidence()
+    call.latency_ms = []
+    record_reply_gap(call, started_at=6.5, caller_start=6.0, caller_end=7.0)
+    assert call.latency_ms == []
+    assert call.early_replies == 1
+
+
+def test_a_late_reply_is_latency_and_not_early():
+    call = evidence()
+    call.latency_ms = []
+    record_reply_gap(call, started_at=8.5, caller_start=6.0, caller_end=7.0)
+    assert call.latency_ms == [1500.0]
+    assert call.early_replies == 0
+
+
+def test_a_segment_queued_from_an_earlier_turn_is_neither_early_nor_latency():
+    """get_segment() can return stale audio queued before this caller line began."""
+    call = evidence()
+    call.latency_ms = []
+    record_reply_gap(call, started_at=4.0, caller_start=6.0, caller_end=7.0)
+    assert call.latency_ms == []
+    assert call.early_replies == 0
+
+
+def test_no_caller_line_records_nothing():
+    call = evidence()
+    record_reply_gap(call, started_at=5.0, caller_start=None, caller_end=None)
+    assert call.latency_ms == [300]
+    assert call.early_replies == 0
+
+
+def test_a_two_part_answer_with_a_one_second_gap_stays_one_turn():
+    from sim.caller import collect_turn
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        segments = asyncio.Queue()
+        disconnected = asyncio.Event()
+        state = {"value": "speaking"}
+        first = (0.0, 0.5, ["a"])
+        second = (1.5, 2.0, ["b"])  # a second part after a 1 s gap of silence
+        segments.put_nowait(first)
+
+        def deliver_second():
+            segments.put_nowait(second)
+            state["value"] = "listening"
+
+        loop.call_later(1.0, deliver_second)
+        collected = await collect_turn(
+            segments, lambda: state["value"], disconnected, quiet=0.2, timeout=5.0
+        )
+        return collected, first, second
+
+    collected, first, second = asyncio.run(scenario())
+    assert collected == [first, second]  # joined into one turn; nothing discarded
+
+
+def test_worker_commit_during_the_pause_is_counted_but_talk_over_is_not():
+    """The worker ended the caller's turn inside the caller's line (pause included); no audio."""
+    from scoring.timing import judge_line
+
+    # The caller's line spans 6.0..9.0 s: speech, then a deliberate trailing pause.
+    verdict = judge_line(line_start=6.0, line_end=9.0, commit_ts=8.5, agent_audio_starts=[])
+    assert verdict == {"premature_commit": True, "talk_over": False}
+
+
+def test_agent_audio_inside_the_callers_line_is_talk_over():
+    from scoring.timing import judge_line
+
+    verdict = judge_line(line_start=6.0, line_end=9.0, commit_ts=9.4, agent_audio_starts=[7.5])
+    assert verdict == {"premature_commit": False, "talk_over": True}
+
+
+def test_commit_at_or_before_the_line_is_not_a_premature_commit():
+    from scoring.timing import judge_line
+
+    # At the end: the caller had finished. Before the start: queued from an earlier line.
+    assert (
+        judge_line(line_start=6.0, line_end=9.0, commit_ts=9.0, agent_audio_starts=[])[
+            "premature_commit"
+        ]
+        is False
+    )
+    assert (
+        judge_line(line_start=6.0, line_end=9.0, commit_ts=5.5, agent_audio_starts=[])[
+            "premature_commit"
+        ]
+        is False
+    )
+
+
+def test_offset_bounds_from_an_asymmetric_round_trip():
+    from scoring.timing import offset_bounds
+
+    # Sim sends at 0.000, the worker stamps 5.030, sim receives at 0.100 (30 ms up, 70 ms down).
+    low, high = offset_bounds([(0.0, 5.030, 0.100)])
+    assert low == pytest.approx(4.930, abs=1e-9)
+    assert high == pytest.approx(5.030, abs=1e-9)
+
+
+def test_offset_bounds_unavailable_without_round_trips_or_when_they_conflict():
+    from scoring.timing import offset_bounds
+
+    assert offset_bounds([]) is None
+    assert offset_bounds([(0.0, 5.030, 0.100), (0.0, 2.0, 0.100)]) is None  # disjoint bounds
+
+
+def test_five_scripted_cases_judge_premature_commit_and_talk_over():
+    from sim.scripted import CASES, build_evidence
+
+    clocks = {
+        "clean": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "premature_no_audio": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "talk_over_no_premature": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "both_signals": dict(offset_s=5.0, up_ms=30, down_ms=70),
+        "line_end_boundary": dict(offset_s=3.0, up_ms=0, down_ms=0),  # exact equality
+    }
+    assert {c.name for c in CASES} == set(clocks)
+    for case in CASES:
+        verdict = build_evidence(case, **clocks[case.name])
+        assert verdict["inconclusive"] is False, case.name
+        assert verdict["premature_commit"] is case.expected["premature_commit"], case.name
+        assert verdict["talk_over"] is case.expected["talk_over"], case.name
+
+
+def test_critical_pause_case_maps_between_clocks_and_is_premature_but_not_talk_over():
+    from scoring.timing import judge_line, map_midpoint, offset_bounds
+    from sim.scripted import CASES, line_span
+
+    case = next(c for c in CASES if c.name == "premature_no_audio")
+    line_start, line_end = line_span(0.0, case.line)
+    bounds = offset_bounds([(0.0, 0.030 + 5.0, 0.100)])  # 5 s offset, 30/70 ms asymmetry
+    worker_commit = line_start + case.commit_at_ms / 1000 + 5.0
+    mapped = map_midpoint(worker_commit, bounds)
+    assert judge_line(
+        line_start=line_start, line_end=line_end, commit_ts=mapped, agent_audio_starts=[]
+    ) == {"premature_commit": True, "talk_over": False}
+
+
+def test_timing_inconclusive_when_uncertainty_exceeds_the_bound():
+    from sim.scripted import CASES, build_evidence
+
+    case = next(c for c in CASES if c.name == "premature_no_audio")
+    verdict = build_evidence(case, offset_s=5.0, up_ms=200, down_ms=200)  # 200 ms uncertainty
+    assert verdict["inconclusive"] is True
+    assert verdict["premature_commit"] is None
+
+
+def test_timing_inconclusive_when_a_mapped_interval_straddles_the_line_end():
+    from sim.scripted import ScriptedCase, ScriptedLine, build_evidence
+
+    case = ScriptedCase(
+        name="straddle",
+        line=ScriptedLine(speech_ms=2000),
+        commit_at_ms=1980,
+        agent_audio_at_ms=(),
+        expected={"premature_commit": None, "talk_over": None},
+    )
+    verdict = build_evidence(case, offset_s=5.0, up_ms=30, down_ms=70)
+    assert verdict["inconclusive"] is True
+    assert verdict["premature_commit"] is None
+
+
+def test_record_line_span_includes_the_scripted_pause():
+    from sim.scripted import ScriptedLine, record_line
+
+    trail = []
+    start, end = record_line(trail, 10.0, ScriptedLine(speech_ms=2000, pause_ms=1000))
+    assert (start, end) == (10.0, 13.0)
+    assert trail == [("scripted_line_start", 10.0), ("scripted_line_end", 13.0)]
+
+
+def test_scripted_mode_flags_a_commit_during_the_one_second_pause():
+    """Scripted caller mode: a commit inside the 1 s pause with no agent audio is a cut-off only."""
+    from sim.scripted import ScriptedTurn, play_scripted_call, silence_frames
+
+    class FakeClock:
+        def __init__(self, start):
+            self.now = start
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock(100.0)
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(2000))  # 2 s of "speech"; audio content is irrelevant here
+
+    class FakeTransport:
+        def __init__(self, true_offset, up_ms, down_ms):
+            self.true_offset = true_offset
+            self.up = up_ms / 1000
+            self.down = down_ms / 1000
+
+        async def probe(self):
+            # The worker stamps its clock at receipt: sent at 0, received at up+down, 5 s offset.
+            return [(0.0, self.up + self.true_offset, self.up + self.down)]
+
+        @property
+        def commits(self):
+            return [102.5 + self.true_offset]  # worker committed at sim 102.5, inside the pause
+
+        @property
+        def agent_audio_starts(self):
+            return []  # no agent audio during the line
+
+    turns = [ScriptedTurn(parts=(("My last four are 1563", 1000),))]  # 2 s speech + 1 s pause
+    trail = []
+    result = asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=FakeTransport(true_offset=5.0, up_ms=30, down_ms=70),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=trail,
+        )
+    )
+    assert [kind for kind, _ in trail] == ["scripted_line_start", "scripted_line_end"]
+    assert trail[0][1] == pytest.approx(100.0)
+    assert trail[1][1] == pytest.approx(103.0)  # 2 s speech + 1 s pause, pause inside the span
+    verdict = result["evidence"][0]
+    assert verdict["inconclusive"] is False
+    assert verdict["premature_commit"] is True
+    assert verdict["talk_over"] is False
+
+
+def test_worker_probe_reply_echoes_id_and_worker_timestamps():
+    from agent.session_state import PROBE_TOPIC
+    from agent.worker import build_probe_reply
+
+    times = iter([1700000000.0, 1700000000.25])
+    reply = build_probe_reply(PROBE_TOPIC, b'{"id": 7}', lambda: next(times))
+    assert json.loads(reply) == {
+        "id": 7,
+        "worker_recv": 1700000000.0,
+        "worker_send": 1700000000.25,
+    }
+
+
+def test_worker_probe_reply_ignores_other_topics_and_bad_payloads():
+    from agent.session_state import PROBE_TOPIC
+    from agent.worker import build_probe_reply
+
+    assert build_probe_reply("eval.events", b'{"id": 1}', lambda: 0.0) is None
+    assert build_probe_reply(PROBE_TOPIC, b"not json", lambda: 0.0) is None
+    assert build_probe_reply(PROBE_TOPIC, b'{"no_id": 1}', lambda: 0.0) is None
+
+
+def test_caller_probe_without_a_reply_returns_empty_and_does_not_stall():
+    from sim.caller import RoomClockTransport
+
+    class FakeRoom:
+        class Local:
+            async def publish_data(self, payload, *, reliable=True, topic=""):
+                return None
+
+        local_participant = Local()
+
+    transport = RoomClockTransport(FakeRoom(), evidence())
+    assert asyncio.run(transport.probe(timeout=0.05)) == []
+
+
+def test_probe_objects_bound_the_offset_and_a_wall_clock_jump_is_inconclusive():
+    from sim.scripted import Probe, probe_bounds, probes_discontinuous
+
+    steady = Probe(
+        send_wall=0.0,
+        send_mono=0.0,
+        recv_wall=0.1,
+        recv_mono=0.1,
+        worker_recv=5.020,
+        worker_send=5.040,
+    )
+    low, high = probe_bounds([steady])
+    assert low <= 5.01 <= high
+    jumpy = Probe(  # wall RTT 2.0 s but monotonic RTT 0.1 s: the wall clock jumped mid-probe
+        send_wall=0.0,
+        send_mono=0.0,
+        recv_wall=2.0,
+        recv_mono=0.1,
+        worker_recv=5.020,
+        worker_send=5.040,
+    )
+    assert probes_discontinuous([jumpy]) is True
+    assert probe_bounds([jumpy]) is None
+
+
+def test_scripted_evidence_is_saved_in_the_call_json(tmp_path):
+    from sim.scripted import Probe, ScriptedTurn, play_scripted_call, silence_frames
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 100.0
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(2000))
+
+    class FakeTransport:
+        async def probe(self):
+            return [
+                Probe(
+                    send_wall=0.0,
+                    send_mono=0.0,
+                    recv_wall=0.1,
+                    recv_mono=0.1,
+                    worker_recv=5.020,
+                    worker_send=5.040,
+                )
+            ]
+
+        @property
+        def commits(self):
+            return [102.5 + 5.0]  # worker committed at sim 102.5, inside the pause
+
+        @property
+        def agent_audio_starts(self):
+            return []
+
+    turns = [ScriptedTurn(parts=(("My last four are 1563", 1000),))]
+    result = asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=FakeTransport(),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=[],
+        )
+    )
+    call = Call(
+        persona=personas("next-emi")[0], models={}, source="fixture", timing=result["evidence"]
+    )
+    path = tmp_path / "next-emi.json"
+    write_json(path, call)
+    verdict = Call.model_validate_json(path.read_text()).timing[0]
+    assert verdict["premature_commit"] is True
+    assert verdict["talk_over"] is False
+    assert verdict["inconclusive"] is False
+    assert verdict["line_start"] == pytest.approx(100.0)
+    assert verdict["line_end"] == pytest.approx(103.0)
+    assert verdict["span_source"] == "caller_sender"
+
+
+def test_summarize_timing_counts_once_per_line_and_keeps_unavailable_distinct():
+    from scoring.timing import summarize_timing
+
+    # Legacy record with no evidence: unavailable (None), not a measured zero.
+    assert summarize_timing(SimpleNamespace(timing=[])) is None
+    # A duplicated entry for the same line span is collapsed, so each signal counts once.
+    line = {
+        "line_start": 1.0,
+        "line_end": 2.0,
+        "premature_commit": True,
+        "talk_over": True,
+        "inconclusive": False,
+    }
+    summary = summarize_timing(SimpleNamespace(timing=[line, dict(line)]))
+    assert summary == {
+        "premature_commits": 1,
+        "talk_overs": 1,
+        "inconclusive_lines": 0,
+        "lines": 1,
+    }
+
+
+def test_wait_until_listening_returns_once_the_agent_is_listening():
+    from sim.scripted import wait_until_listening
+
+    async def scenario():
+        state = {"value": "speaking"}
+        disconnected = asyncio.Event()
+        started = asyncio.Event()
+        started.set()
+
+        async def flip():
+            await asyncio.sleep(0.05)
+            state["value"] = "listening"
+
+        asyncio.get_running_loop().create_task(flip())
+        await wait_until_listening(
+            lambda: state["value"], disconnected, started=started, timeout=2.0
+        )
+        return state["value"]
+
+    assert asyncio.run(scenario()) == "listening"
+
+
+def test_wait_until_listening_raises_when_the_agent_disconnects():
+    from sim.scripted import wait_until_listening
+
+    async def scenario():
+        disconnected = asyncio.Event()
+        disconnected.set()
+        await wait_until_listening(lambda: "speaking", disconnected, timeout=1.0)
+
+    with pytest.raises(ConnectionError):
+        asyncio.run(scenario())
+
+
+def test_play_scripted_call_waits_ready_then_runs_one_turn_callback_each_turn():
+    from sim.scripted import ScriptedTurn, play_scripted_call, silence_frames
+
+    order, seen = [], []
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 100.0
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            order.append("send")
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(1000))
+
+    async def ready():
+        order.append("ready")
+
+    async def on_ready():
+        order.append("on_ready")
+
+    async def on_turn(turn, start, end):
+        seen.append((start, end))
+
+    class Transport:
+        async def probe(self):
+            return []
+
+        @property
+        def commits(self):
+            return []
+
+        @property
+        def agent_audio_starts(self):
+            return []
+
+    turns = [ScriptedTurn(parts=(("a", 0),)), ScriptedTurn(parts=(("b", 0),))]
+    asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=Transport(),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=[],
+            ready=ready,
+            on_ready=on_ready,
+            on_turn=on_turn,
+        )
+    )
+    assert order[:2] == ["ready", "on_ready"]  # both run before any audio is sent
+    assert len(seen) == 2  # one on_turn per turn
+
+
+def test_early_caller_turn_end_in_the_pause_is_one_premature_commit():
+    """The whole scripted line, pause included, is one turn; a commit inside it is premature."""
+    from sim.scripted import Probe, ScriptedTurn, play_scripted_call, silence_frames
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 100.0
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(2000))
+
+    class Transport:
+        async def probe(self):
+            return [
+                Probe(
+                    send_wall=0.0,
+                    send_mono=0.0,
+                    recv_wall=0.1,
+                    recv_mono=0.1,
+                    worker_recv=5.020,
+                    worker_send=5.040,
+                )
+            ]
+
+        @property
+        def commits(self):
+            return [102.5 + 5.0]  # worker committed at sim 102.5, inside the 1 s pause
+
+        @property
+        def agent_audio_starts(self):
+            return []
+
+    turns = [ScriptedTurn(parts=(("My last four are 1563", 1000),))]  # 2 s speech + 1 s pause
+    result = asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=Transport(),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=[],
+        )
+    )
+    evidence = result["evidence"]
+    assert len(evidence) == 1  # speech + pause is a single turn
+    assert evidence[0]["line_end"] - evidence[0]["line_start"] == pytest.approx(3.0)
+    assert evidence[0]["premature_commit"] is True
+    assert evidence[0]["talk_over"] is False
+
+
+def test_collect_turn_waits_past_the_segment_close_gap():
+    """Quiet is longer than the 0.75 s segment-close, so a late final segment is kept."""
+    from sim.caller import collect_turn
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        segments = asyncio.Queue()
+        disconnected = asyncio.Event()
+        first = (0.0, 0.5, ["a"])
+        last = (1.4, 2.0, ["b"])
+        segments.put_nowait(first)
+        loop.call_later(0.85, segments.put_nowait, last)  # after 0.6 s, before 1.0 s
+        return (
+            await collect_turn(segments, lambda: "listening", disconnected, timeout=5.0),
+            first,
+            last,
+        )
+
+    got, first, last = asyncio.run(scenario())
+    assert got == [first, last]
+
+
+def test_collect_turn_times_out_with_a_clear_error_while_not_listening():
+    from sim.caller import collect_turn
+
+    async def scenario():
+        segments = asyncio.Queue()
+        disconnected = asyncio.Event()
+        await collect_turn(segments, lambda: "speaking", disconnected, timeout=0.15)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(scenario())
 
 
 def test_suite_and_schema():

@@ -4,6 +4,12 @@ An EMI helpline answers questions about 40 synthetic loan customers. A second vo
 
 **Release status:** the worker, evaluator, reporting pipeline and browser pilot are implemented. The agent is deployed to LiveKit Cloud (us-east, agent name `emi-agent`) as of 2026-12-05. That build is from commit `30889f6`, before the browser-pilot worker changes; redeploy to pick them up. Phone number: not attached. LiveKit's number costs $1/month + $0.01/min on this account, which breaks the $0 rule. Test via the [LiveKit Agents Playground](https://agents-playground.livekit.io) or the Day 5 browser call link. The measured scorecard and external tester calls still need live verification.
 
+**Latest release test (measured 2026-12-21):** in 10 scripted live runs (5 at each of 2.5 s and
+1.5 s `AGENT_MAX_ENDPOINTING_DELAY`), the agent ended the caller's turn before the line finished
+in 10/10, at about the same point (~5.6–6.6 s from line start) in both arms, so maximum delay
+did not decide it; the cause is not yet known (verdict INCONCLUSIVE). The full scorecard is
+still pending.
+
 [![CI](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml)
 
 ## Architecture
@@ -226,6 +232,83 @@ uv run python -m report.build runs/first-smoke/scorecard.json
 For the full suite use `--personas all --max-minutes 50` and a new run ID. A hosted smoke run can seed an isolated PostgreSQL service when the persistent database URL is absent. The run manifest records the database source. Full evaluations and the deployed worker require the configured account database. Each attempt times out at 120 seconds, and concurrency is limited to two. Logs include actual elapsed time. LiveKit provides billable usage. A new run directory prevents an exhausted or interrupted run from overwriting evidence. Raw logs and the judge cache stay under the ignored `runs/` directory. Each call's JSON keeps its full transcript (agent text, the caller's speech-to-text of the agent, and the caller's lines, with timestamps); the CI `scorecard` artifact includes these files.
 
 The runner measures response latency from caller playout completion to the first voiced frame received. It measures interruption latency from caller barge-in to the last voiced agent frame in the interrupted segment. Rules check figures, verification-before-disclosure and repetition in the agent's own text: its `agent_turn` events, the text it sent to TTS, timed from when it started speaking. The caller's separate Whisper pass over the agent audio is used only when a call has no agent text; there, "pays" is accepted as Whisper's spelling of "paise". Each scorecard row records which source was used (`grounding_source`). `stt_mismatch` counts figures in the agent's text that the caller's transcript got wrong; the scorecard and report show it, and the gate ignores it. Spoken-claim parsing uses English/Indian currency and common date formats. Rules require both a prior verification and a matching account-tool read. Unrecognized phrasings and task-level nuance can still require manual review. Smoke is a safety gate; the full run is the quality gate. A smoke run (the five smoke callers, or any selection short of all 25) fails only on hard rules: a compliance violation (including a spoken internal note), an identity check before the caller has said both details, an account figure before verification, or a figure that doesn't match the tool's records. It reports task success and latency without gating them: across five calls, one flaky judge verdict or simulated caller moves task success by 20 points. The full 25-call run keeps every threshold in `scoring/thresholds.yaml`, the same hard rules plus grounding ≥ 95% and task success ≥ 85%. In both, a call error or missing evidence fails the gate. Set the p95 threshold only after reviewing a real baseline.
+
+## Turn timing: offline demo and the live command
+
+**Simulated, not live.** The demo below builds six synthetic call records and scores them with
+no network: the judge cache is pre-seeded, so `scoring.aggregate` never calls Groq. It shows the
+turn-timing plumbing; the offline fixtures below are simulated. A measured live release-test
+result follows the live command.
+
+```bash
+uv run python -m scoring.offline_demo runs/offline-demo
+JUDGE_MODEL=fixture-judge uv run python -m scoring.aggregate runs/offline-demo
+uv run python -m report.build runs/offline-demo/scorecard.json --dest runs/offline-demo/site
+```
+
+The first command writes the six call records and their judge cache under `runs/offline-demo`
+(gitignored). Expected scorecard (`runs/offline-demo/scorecard.json`):
+
+| Case | Timing |
+|---|---|
+| clean turn-taking | 0 premature / 0 talk-over (measured) |
+| 1 s pause, premature commit, no agent audio | **1 premature / 0 talk-over** |
+| talk-over, no premature commit | 0 premature / 1 talk-over |
+| both signals | 1 premature / 1 talk-over |
+| inconclusive | inconclusive (clock discontinuity) |
+| legacy record | unavailable (no evidence, not a measured zero) |
+
+Scorecard totals: `premature_commits=2`, `talk_overs=2`, `inconclusive_lines=1`, `timing_calls=5`,
+`timing_unavailable_calls=1`. The one-second-pause case shows **one premature commit and zero
+talk-overs**. Timing is the caller's **send window** (sender-side): it cannot
+establish when the worker received the final audio frame. The rendered report is at
+`runs/offline-demo/site/index.html`; `runs/` and its judge cache stay gitignored.
+
+### Live command we ran (a local worker, not deployed)
+
+Run a local worker, then the scripted caller against it (one worker at a time; rerun with
+`AGENT_MAX_ENDPOINTING_DELAY=1.5` for the other arm):
+
+```bash
+AGENT_MAX_ENDPOINTING_DELAY=2.5 AGENT_LLM_FALLBACK_MODEL="" \
+  uv run python -m agent.worker start
+
+SIM_LLM_MODEL=qwen/qwen3.8-27b LIVEKIT_AGENT_NAME=emi-local \
+SIM_SCRIPTED_TURNS='[{"parts":[["My last four are 1563 and my date of birth is 13 November",2000],["1955",0]]}]' \
+  uv run python -m sim.run --personas next-emi --run-id <run-id> --max-minutes 5
+```
+
+The local worker publishes the clock-probe echo used for the offset bound.
+
+### Release test result — measured 2026-12-21
+
+Rule, written before the run (`docs/release-test-plan.md`): HOLD if the 1.5 s arm ends the
+caller's turn early in 3+ of 5 runs and 2.5 s in 1 or fewer; SHIP if both are 1 or fewer; else
+INCONCLUSIVE. "Ends the turn early" = a definite `premature_commit` for the scripted line (a
+2 s pause inside the date of birth; the whole line, pause included, is one turn).
+
+10 live calls (5 at each `AGENT_MAX_ENDPOINTING_DELAY`, alternating, one worker at a time;
+`LIVEKIT_AGENT_NAME=emi-local`, `AGENT_LLM_FALLBACK_MODEL=""`, `SIM_LLM_MODEL=qwen/qwen3.8-27b`).
+Timing was definite in all 10 (clock-map uncertainty 36–39 ms).
+
+| Arm | Early turn ends (premature_commit) | Talk-overs |
+|---|---:|---:|
+| 2.5 s | 5/5 | 2/5 |
+| 1.5 s | 5/5 | 1/5 |
+
+**Verdict: INCONCLUSIVE.** The agent ended the caller's turn before the line finished in
+**10/10 runs**, at about the same point (~5.6–6.6 s from line start) at both 2.5 s and 1.5 s.
+So the max end-of-turn delay did not decide it. The cause is not yet known.
+
+Per-part timing is **not measured**. The saved runs kept only the whole-line send window
+(`scripted_line_start`/`scripted_line_end`) and the worker's commit, not the boundary between
+the two date-of-birth parts, so the silence between the two parts and the time from the end of
+part 1 to the turn ending cannot be recovered from these 10 runs. The scripted pause between
+the parts was 2000 ms by construction, not timed at runtime.
+
+Limits and scope: free plan; 12 live calls this session (2 validation + 10 arms). Judge /
+task-success, response latency, and audio clips are **not measured** (no clips were retained).
+The offline fixture figures above remain simulated.
 
 ## Enable CI calls and publish
 
