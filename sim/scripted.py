@@ -315,21 +315,25 @@ async def play_scripted_call(
     trail,
     sample_rate: int = 16000,
     ready=None,
+    on_ready=None,
     on_turn=None,
     drift_ppm: float = 50.0,
     max_uncertainty_ms: float = 100.0,
 ) -> dict:
     """Drive a scripted call: wait until the agent is ready, probe, send each turn, then judge.
 
-    `ready()` is awaited before the first turn (e.g. wait for the greeting). `on_turn(turn,
-    start, end)` is awaited after each turn so the caller can collect and record the agent's
-    reply. transport.probe() returns timestamped round trips; transport.commits are the
+    `ready()` is awaited before the first turn (e.g. wait for the greeting), then `on_ready()`
+    (e.g. record the greeting as its own agent turn). `on_turn(turn, start, end)` is awaited after
+    each turn so the caller can collect and record the agent's reply. transport.probe() returns
+    timestamped round trips; transport.commits are the
     worker's caller_turn_committed times (worker clock) and transport.agent_audio_starts are
     the agent's audio starts the caller heard (simulator clock). Each commit is paired to the
     line whose span contains its mapped midpoint.
     """
     if ready is not None:
         await ready()
+    if on_ready is not None:
+        await on_ready()
     probes = list(await transport.probe())
     call_start = clock()
     spans = []

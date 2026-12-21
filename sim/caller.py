@@ -127,19 +127,26 @@ def record_reply_gap(
         call.early_replies += 1
 
 
-async def collect_turn(segments, agent_state, disconnected, *, quiet=0.6, timeout=8.0):
+async def collect_turn(segments, agent_state, disconnected, *, quiet=1.0, timeout=45.0):
     """Collect every agent segment for one reply into a single turn.
 
-    Waits for at least one segment, then keeps collecting until the agent is back to
-    "listening" and no further segment arrives within `quiet`, or `timeout` caps it. Segments
-    are joined into one turn and nothing is discarded. Raises ConnectionError if the agent
-    disconnects first.
+    Keeps waiting while the agent is thinking or speaking; returns only once it is back to
+    "listening" and no segment has arrived for `quiet`. `quiet` is longer than the Listener's
+    0.75 s segment-close delay, so the last segment is not left for the next turn. If the agent
+    has not returned to "listening" within `timeout`, raises TimeoutError. Raises
+    ConnectionError if the agent disconnects first.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     collected = []
-    while loop.time() < deadline:
-        wait = min(quiet, max(deadline - loop.time(), 0.0))
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"agent did not return to listening within {timeout:g}s "
+                f"(last state {agent_state()!r}, {len(collected)} segment(s))"
+            )
+        wait = min(quiet, remaining)
         take = asyncio.create_task(segments.get())
         gone = asyncio.create_task(disconnected.wait())
         done, _ = await asyncio.wait(
@@ -350,6 +357,23 @@ async def play_call(call: Call):
                     lambda: agent_state["value"], gone, started=listener.started
                 )
 
+            async def on_ready():
+                # The greeting is its own agent turn; record it before the first scripted line so
+                # it is not merged into the first reply.
+                segments = await collect_turn(listener.segments, lambda: agent_state["value"], gone)
+                if segments:
+                    frames = [frame for seg in segments for frame in seg[2]]
+                    heard = await stt.recognize(frames)
+                    heard_text = heard.alternatives[0].text if heard.alternatives else ""
+                    call.turns.append(
+                        Turn(
+                            role="agent",
+                            text=heard_text,
+                            start=segments[0][0],
+                            end=segments[-1][1],
+                        )
+                    )
+
             async def on_turn(turn, start, end):
                 # Record the caller's turn, then collect and record the agent's reply.
                 text = " ".join(part for part, _ in turn.parts)
@@ -377,6 +401,7 @@ async def play_call(call: Call):
                 trail=call.audio_events,
                 sample_rate=tts.sample_rate,
                 ready=ready,
+                on_ready=on_ready,
                 on_turn=on_turn,
             )
             call.timing = result["evidence"]

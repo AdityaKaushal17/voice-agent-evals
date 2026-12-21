@@ -527,6 +527,9 @@ def test_play_scripted_call_waits_ready_then_runs_one_turn_callback_each_turn():
     async def ready():
         order.append("ready")
 
+    async def on_ready():
+        order.append("on_ready")
+
     async def on_turn(turn, start, end):
         seen.append((start, end))
 
@@ -552,10 +555,11 @@ def test_play_scripted_call_waits_ready_then_runs_one_turn_callback_each_turn():
             synthesise=synthesise,
             trail=[],
             ready=ready,
+            on_ready=on_ready,
             on_turn=on_turn,
         )
     )
-    assert order[0] == "ready"  # ready() runs before any audio is sent
+    assert order[:2] == ["ready", "on_ready"]  # both run before any audio is sent
     assert len(seen) == 2  # one on_turn per turn
 
 
@@ -622,6 +626,40 @@ def test_early_caller_turn_end_in_the_pause_is_one_premature_commit():
     assert evidence[0]["line_end"] - evidence[0]["line_start"] == pytest.approx(3.0)
     assert evidence[0]["premature_commit"] is True
     assert evidence[0]["talk_over"] is False
+
+
+def test_collect_turn_waits_past_the_segment_close_gap():
+    """Quiet is longer than the 0.75 s segment-close, so a late final segment is kept."""
+    from sim.caller import collect_turn
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        segments = asyncio.Queue()
+        disconnected = asyncio.Event()
+        first = (0.0, 0.5, ["a"])
+        last = (1.4, 2.0, ["b"])
+        segments.put_nowait(first)
+        loop.call_later(0.85, segments.put_nowait, last)  # after 0.6 s, before 1.0 s
+        return (
+            await collect_turn(segments, lambda: "listening", disconnected, timeout=5.0),
+            first,
+            last,
+        )
+
+    got, first, last = asyncio.run(scenario())
+    assert got == [first, last]
+
+
+def test_collect_turn_times_out_with_a_clear_error_while_not_listening():
+    from sim.caller import collect_turn
+
+    async def scenario():
+        segments = asyncio.Queue()
+        disconnected = asyncio.Event()
+        await collect_turn(segments, lambda: "speaking", disconnected, timeout=0.15)
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(scenario())
 
 
 def test_suite_and_schema():
