@@ -299,9 +299,12 @@ def test_scripted_mode_flags_a_commit_during_the_one_second_pause():
             trail=trail,
         )
     )
-    assert [kind for kind, _ in trail] == ["scripted_line_start", "scripted_line_end"]
-    assert trail[0][1] == pytest.approx(100.0)
-    assert trail[1][1] == pytest.approx(103.0)  # 2 s speech + 1 s pause, pause inside the span
+    kinds = [kind for kind, _ in trail]
+    assert kinds[0] == "scripted_line_start" and kinds[-1] == "scripted_line_end"
+    assert "scripted_part_start" in kinds and "scripted_part_end" in kinds
+    span = dict(trail)
+    assert span["scripted_line_start"] == pytest.approx(100.0)
+    assert span["scripted_line_end"] == pytest.approx(103.0)  # 2 s speech + 1 s pause
     verdict = result["evidence"][0]
     assert verdict["inconclusive"] is False
     assert verdict["premature_commit"] is True
@@ -660,6 +663,51 @@ def test_collect_turn_times_out_with_a_clear_error_while_not_listening():
 
     with pytest.raises(TimeoutError):
         asyncio.run(scenario())
+
+
+def test_diagnose_parses_eot_predictions_and_part_boundaries():
+    from sim.diagnose import detectors, parse_eot, summarize
+
+    log = "\n".join(
+        [
+            '{"message": "starting worker"}',
+            '{"message": "eot prediction", "probability": 0.91, "unlikely_threshold": 0.25, '
+            '"endpointing_delay": 1.5, "trigger": "vad", "from_cache": false, '
+            '"eou_model": "turn-detector-v1-mini", "eou_provider": "local"}',
+            "not json",
+        ]
+    )
+    predictions = parse_eot(log)
+    assert len(predictions) == 1
+    assert predictions[0]["probability"] == 0.91
+    assert detectors(predictions) == ["turn-detector-v1-mini"]
+    call = {
+        "audio_events": [
+            ["scripted_line_start", 100.0],
+            ["scripted_part_start", 100.0],
+            ["scripted_part_end", 102.0],
+            ["scripted_part_start", 104.0],
+            ["scripted_part_end", 105.0],
+            ["scripted_line_end", 105.0],
+        ],
+        "events": [{"type": "caller_turn_committed", "ts": 102.5}],
+    }
+    summary = summarize(call)
+    assert summary["parts"] == 2
+    assert summary["silence_between_parts_s"] == [2.0]  # 104.0 - 102.0
+    assert summary["commit_from_line_start_s"] == 2.5
+
+
+def test_write_wav_roundtrips_a_frame(tmp_path):
+    import wave
+
+    from sim.audio import write_wav
+
+    frame = rtc.AudioFrame(np.zeros(320, dtype=np.int16).tobytes(), 16000, 1, 320)
+    path = tmp_path / "c.wav"
+    write_wav(path, [frame])
+    with wave.open(str(path), "rb") as wav:
+        assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (1, 16000, 320)
 
 
 def test_suite_and_schema():

@@ -2,7 +2,9 @@
 
 import asyncio
 import time
+import wave
 from contextlib import aclosing
+from pathlib import Path
 
 import numpy as np
 from livekit import rtc
@@ -64,3 +66,16 @@ class Listener:
                 await asyncio.gather(pending, return_exceptions=True)
                 if frames:
                     await self.segments.put((start, self.last_voiced, frames))
+
+
+def write_wav(path, frames) -> None:
+    """Write int16 mono audio frames to a WAV file. Diagnostic capture only (synthetic caller)."""
+    if not frames:
+        return
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(frames[0].sample_rate)
+        for frame in frames:
+            wav.writeframes(bytes(frame.data))
