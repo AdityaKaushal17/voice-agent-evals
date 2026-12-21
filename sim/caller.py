@@ -17,13 +17,14 @@ from openai import AsyncOpenAI, RateLimitError
 
 from agent.db import EmiRepository
 from agent.normalize import spoken_dates, spoken_last4s
-from agent.session_state import EVAL_TOPIC
+from agent.session_state import CALLER_TURN_COMMITTED, EVAL_TOPIC
 from agent.tools import render_last_payment, render_next_emi, render_outstanding
 from agent.worker import Settings, build_tts
 from db.seed import generate
 from sim.access import room_access
 from sim.audio import Listener, mix_noise
 from sim.schema import Call, Event, Turn
+from sim.scripted import play_scripted_call, turns_from_env
 
 DONE = re.compile(r"\[\s*done\s*\]", re.IGNORECASE)
 SPEAKABLE = re.compile(r"[^\W_]")  # a letter or digit in any script
@@ -159,6 +160,30 @@ async def collect_turn(segments, agent_state, disconnected, *, quiet=0.6, timeou
     return collected
 
 
+class RoomClockTransport:
+    """Worker events and clock probes for the opt-in scripted caller mode.
+
+    commits: the worker's caller_turn_committed times, on the worker clock, from eval events.
+    agent_audio_starts: when the caller-heard agent audio began, on the simulator clock.
+    probe(): would time a round trip to bound the worker-to-simulator offset, but the worker does
+    not yet echo a timestamp, so it returns no round trips and the timing is inconclusive.
+    """
+
+    def __init__(self, call: Call):
+        self.call = call
+
+    async def probe(self) -> list:
+        return []
+
+    @property
+    def commits(self) -> list[float]:
+        return [e.ts for e in self.call.events if e.type == CALLER_TURN_COMMITTED]
+
+    @property
+    def agent_audio_starts(self) -> list[float]:
+        return [at for kind, at in self.call.audio_events if kind == "agent_audio_start"]
+
+
 async def play_call(call: Call):
     profile = call.persona
     settings = Settings.from_env()
@@ -269,6 +294,19 @@ async def play_call(call: Call):
         interruption_frames = (
             await frames_for(interruption) if profile.condition == "barge-in" else []
         )
+        scripted = turns_from_env(os.environ.get("SIM_SCRIPTED_TURNS"))
+        if scripted:
+            await play_scripted_call(
+                scripted,
+                transport=RoomClockTransport(call),
+                sender=source,
+                clock=time.time,
+                synthesise=frames_for,
+                trail=call.audio_events,
+                sample_rate=tts.sample_rate,
+            )
+            call.outcome = "complete"
+            return
         caller_start = caller_end = None
         try:
             for turn_no in range(profile.max_turns + 1):

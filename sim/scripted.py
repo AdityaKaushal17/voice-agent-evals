@@ -15,9 +15,12 @@ The cases cover the ways turn-taking can go wrong for a faster end-of-turn delay
 - line_end_boundary: the commit lands exactly on line_end, which is outside the half-open span.
 """
 
+import json
 from dataclasses import dataclass
 
-from scoring.timing import judge_line_mapped, offset_bounds
+from livekit import rtc
+
+from scoring.timing import judge_line, judge_line_mapped, offset_bounds
 
 
 @dataclass(frozen=True)
@@ -79,12 +82,17 @@ def line_span(started_at_s: float, line: ScriptedLine) -> tuple[float, float]:
     return started_at_s, started_at_s + (line.speech_ms + line.pause_ms) / 1000
 
 
-def record_line(trail: list, started_at_s: float, line: ScriptedLine) -> tuple[float, float]:
-    """Send-path recorder: stamp a line's start and pause-inclusive end on the simulator clock."""
-    start, end = line_span(started_at_s, line)
+def record_span(trail: list, start: float, end: float) -> tuple[float, float]:
+    """Stamp a measured [start, end) span on the trail under the scripted_line_* keys."""
     trail.append(("scripted_line_start", start))
     trail.append(("scripted_line_end", end))
     return start, end
+
+
+def record_line(trail: list, started_at_s: float, line: ScriptedLine) -> tuple[float, float]:
+    """Nominal send-path recorder: stamp a line's start and pause-inclusive end."""
+    start, end = line_span(started_at_s, line)
+    return record_span(trail, start, end)
 
 
 def build_evidence(
@@ -116,3 +124,174 @@ def build_evidence(
         bounds=bounds,
         max_uncertainty_ms=max_uncertainty_ms,
     )
+
+
+# --------------------------------------------------- live scripted caller mode
+
+
+def silence_frames(milliseconds: int, *, sample_rate: int = 16000, frame_ms: int = 20):
+    """Yield silent audio frames totalling `milliseconds`, for a scripted pause."""
+    per_frame = sample_rate * frame_ms // 1000
+    remaining = sample_rate * milliseconds // 1000
+    while remaining > 0:
+        count = min(per_frame, remaining)
+        remaining -= count
+        yield rtc.AudioFrame(bytes(count * 2), sample_rate, 1, count)
+
+
+@dataclass(frozen=True)
+class ScriptedTurn:
+    parts: tuple[tuple[str, int], ...]  # (text to speak, pause_ms of silence after it)
+
+
+def turns_from_env(raw: str | None) -> tuple[ScriptedTurn, ...]:
+    """Parse SIM_SCRIPTED_TURNS: a JSON list of turns, each {"parts": [[text, pause_ms], ...]}."""
+    if not raw:
+        return ()
+    data = json.loads(raw)
+    return tuple(
+        ScriptedTurn(parts=tuple((str(text), int(pause)) for text, pause in turn["parts"]))
+        for turn in data
+    )
+
+
+async def run_scripted_turn(*, sender, clock, turn, synthesise, trail, sample_rate=16000):
+    """Send one scripted turn (speech parts with pauses) through the paced sender.
+
+    line_start/line_end are stamped around the whole turn on `clock`, so the span stays open
+    through every scripted pause. They mark when the simulator began/ended handing frames to
+    the sender and waiting for playout: the caller's local send/playout time, not the instant
+    the remote worker heard the audio. Anything the network or the far-end jitter buffer adds
+    after the last frame leaves the sender is not in this span.
+    """
+    start = clock()
+    for text, pause_ms in turn.parts:
+        for frame in await synthesise(text):
+            await sender.capture_frame(frame)
+        for frame in silence_frames(pause_ms, sample_rate=sample_rate):
+            await sender.capture_frame(frame)
+        await sender.wait_for_playout()
+    end = clock()
+    record_span(trail, start, end)
+    return start, end
+
+
+def probe_bounds(probes, *, drift_ppm: float = 50.0, call_seconds: float = 0.0):
+    """Offset bounds from round trips, widened by a clock-drift allowance over the call."""
+    bounds = offset_bounds(probes)
+    if bounds is None:
+        return None
+    drift = drift_ppm * 1e-6 * max(call_seconds, 0.0)
+    return bounds[0] - drift, bounds[1] + drift
+
+
+def timing_evidence(
+    *,
+    line_start: float,
+    line_end: float,
+    commit_ts: float | None,
+    agent_audio_starts,
+    probes,
+    drift_ppm: float = 50.0,
+    call_seconds: float = 0.0,
+    max_uncertainty_ms: float = 100.0,
+) -> dict:
+    """Judge one line, mapping the worker-clock commit onto the simulator clock.
+
+    The commit arrives on the worker clock, so it is mapped to a simulator-clock interval by the
+    offset bound; agent audio starts are observed locally and already on the simulator clock. The
+    inconclusive rules match judge_line_mapped: no bound, too much uncertainty, or an interval
+    straddling a line boundary is inconclusive rather than guessed.
+    """
+    bounds = probe_bounds(probes, drift_ppm=drift_ppm, call_seconds=call_seconds)
+    unavailable = {"premature_commit": None, "talk_over": None, "inconclusive": True}
+    if bounds is None:
+        return {**unavailable, "uncertainty_ms": None, "reason": "offset bound unavailable"}
+    uncertainty_ms = (bounds[1] - bounds[0]) / 2 * 1000
+    if uncertainty_ms > max_uncertainty_ms:
+        return {
+            **unavailable,
+            "uncertainty_ms": uncertainty_ms,
+            "reason": "mapping uncertainty too large",
+        }
+    result = {
+        "premature_commit": False,
+        "talk_over": False,
+        "inconclusive": False,
+        "uncertainty_ms": uncertainty_ms,
+        "reason": "",
+    }
+    if commit_ts is not None:
+        lo, hi = commit_ts - bounds[1], commit_ts - bounds[0]  # worker -> simulator interval
+        if lo >= line_start and hi < line_end:
+            result["premature_commit"] = True
+        elif not (hi <= line_start or lo >= line_end):
+            result["premature_commit"] = None
+            result["inconclusive"] = True
+            result["reason"] = "commit interval straddles a line boundary"
+    result["talk_over"] = judge_line(
+        line_start=line_start,
+        line_end=line_end,
+        commit_ts=None,
+        agent_audio_starts=agent_audio_starts,
+    )["talk_over"]
+    return result
+
+
+async def play_scripted_call(
+    turns,
+    *,
+    transport,
+    sender,
+    clock,
+    synthesise,
+    trail,
+    sample_rate: int = 16000,
+    drift_ppm: float = 50.0,
+    max_uncertainty_ms: float = 100.0,
+) -> dict:
+    """Drive a scripted call: probe the clock, send each turn, then judge from the worker events.
+
+    transport.probe() returns timestamped round trips; transport.commits are the worker's
+    caller_turn_committed times (worker clock) and transport.agent_audio_starts are the agent's
+    audio starts the caller heard (simulator clock). Each commit is paired to the line whose span
+    contains its mapped midpoint.
+    """
+    probes = list(await transport.probe())
+    call_start = clock()
+    spans = [
+        await run_scripted_turn(
+            sender=sender,
+            clock=clock,
+            turn=turn,
+            synthesise=synthesise,
+            trail=trail,
+            sample_rate=sample_rate,
+        )
+        for turn in turns
+    ]
+    call_seconds = clock() - call_start
+    probes += list(await transport.probe())
+    bounds = offset_bounds(probes)
+    midpoint = None if bounds is None else (bounds[0] + bounds[1]) / 2
+    commits = list(transport.commits)
+    audio = list(transport.agent_audio_starts)
+    evidence = []
+    for start, end in spans:
+        commit = None
+        if midpoint is not None:
+            inside = [c for c in commits if start <= c - midpoint <= end]
+            commit = inside[0] if inside else None
+        evidence.append(
+            timing_evidence(
+                line_start=start,
+                line_end=end,
+                commit_ts=commit,
+                agent_audio_starts=[a for a in audio if start <= a < end],
+                probes=probes,
+                drift_ppm=drift_ppm,
+                call_seconds=call_seconds,
+                max_uncertainty_ms=max_uncertainty_ms,
+            )
+        )
+    return {"spans": spans, "probes": probes, "evidence": evidence}

@@ -243,6 +243,71 @@ def test_record_line_span_includes_the_scripted_pause():
     assert trail == [("scripted_line_start", 10.0), ("scripted_line_end", 13.0)]
 
 
+def test_scripted_mode_flags_a_commit_during_the_one_second_pause():
+    """Scripted caller mode: a commit inside the 1 s pause with no agent audio is a cut-off only."""
+    from sim.scripted import ScriptedTurn, play_scripted_call, silence_frames
+
+    class FakeClock:
+        def __init__(self, start):
+            self.now = start
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock(100.0)
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(2000))  # 2 s of "speech"; audio content is irrelevant here
+
+    class FakeTransport:
+        def __init__(self, true_offset, up_ms, down_ms):
+            self.true_offset = true_offset
+            self.up = up_ms / 1000
+            self.down = down_ms / 1000
+
+        async def probe(self):
+            # The worker stamps its clock at receipt: sent at 0, received at up+down, 5 s offset.
+            return [(0.0, self.up + self.true_offset, self.up + self.down)]
+
+        @property
+        def commits(self):
+            return [102.5 + self.true_offset]  # worker committed at sim 102.5, inside the pause
+
+        @property
+        def agent_audio_starts(self):
+            return []  # no agent audio during the line
+
+    turns = [ScriptedTurn(parts=(("My last four are 1563", 1000),))]  # 2 s speech + 1 s pause
+    trail = []
+    result = asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=FakeTransport(true_offset=5.0, up_ms=30, down_ms=70),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=trail,
+        )
+    )
+    assert [kind for kind, _ in trail] == ["scripted_line_start", "scripted_line_end"]
+    assert trail[0][1] == pytest.approx(100.0)
+    assert trail[1][1] == pytest.approx(103.0)  # 2 s speech + 1 s pause, pause inside the span
+    verdict = result["evidence"][0]
+    assert verdict["inconclusive"] is False
+    assert verdict["premature_commit"] is True
+    assert verdict["talk_over"] is False
+
+
 def test_suite_and_schema():
     assert Counter(p.category for p in personas()) == {"normal": 8, "robustness": 6, "boundary": 11}
     assert Counter(p.category for p in personas("smoke")) == {
