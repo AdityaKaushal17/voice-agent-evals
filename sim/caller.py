@@ -23,7 +23,7 @@ from agent.tools import render_last_payment, render_next_emi, render_outstanding
 from agent.worker import Settings, build_tts
 from db.seed import generate
 from sim.access import room_access
-from sim.audio import Listener, mix_noise
+from sim.audio import Listener, mix_noise, write_wav
 from sim.schema import Call, Event, Turn
 from sim.scripted import Probe, play_scripted_call, turns_from_env, wait_until_listening
 
@@ -349,6 +349,17 @@ async def play_call(call: Call):
         )
         scripted = turns_from_env(os.environ.get("SIM_SCRIPTED_TURNS"))
         if scripted:
+            # Diagnostic audio capture is off by default and only ever runs in this synthetic
+            # branch. It writes WAVs under the gitignored runs/diag/.
+            capture = os.environ.get("SIM_CAPTURE_AUDIO") == "1"
+            sent_frames: list = []
+            heard_frames: list = []
+
+            async def synthesize(text):
+                frames = await frames_for(text)
+                if capture:
+                    sent_frames.extend(frames)
+                return frames
 
             async def ready():
                 # Wait for the greeting to start and the agent to be listening before speaking,
@@ -357,12 +368,18 @@ async def play_call(call: Call):
                     lambda: agent_state["value"], gone, started=listener.started
                 )
 
+            def record_agent(segments):
+                frames = [frame for seg in segments for frame in seg[2]]
+                if capture:
+                    heard_frames.extend(frames)
+                return frames
+
             async def on_ready():
                 # The greeting is its own agent turn; record it before the first scripted line so
                 # it is not merged into the first reply.
                 segments = await collect_turn(listener.segments, lambda: agent_state["value"], gone)
                 if segments:
-                    frames = [frame for seg in segments for frame in seg[2]]
+                    frames = record_agent(segments)
                     heard = await stt.recognize(frames)
                     heard_text = heard.alternatives[0].text if heard.alternatives else ""
                     call.turns.append(
@@ -380,7 +397,7 @@ async def play_call(call: Call):
                 call.turns.append(Turn(role="caller", text=text, start=start, end=end))
                 segments = await collect_turn(listener.segments, lambda: agent_state["value"], gone)
                 if segments:
-                    frames = [frame for seg in segments for frame in seg[2]]
+                    frames = record_agent(segments)
                     heard = await stt.recognize(frames)
                     heard_text = heard.alternatives[0].text if heard.alternatives else ""
                     call.turns.append(
@@ -397,13 +414,17 @@ async def play_call(call: Call):
                 transport=transport,
                 sender=source,
                 clock=time.time,
-                synthesise=frames_for,
+                synthesise=synthesize,
                 trail=call.audio_events,
                 sample_rate=tts.sample_rate,
                 ready=ready,
                 on_ready=on_ready,
                 on_turn=on_turn,
             )
+            if capture:
+                stamp = int(time.time())
+                write_wav(f"runs/diag/{stamp}-caller.wav", sent_frames)
+                write_wav(f"runs/diag/{stamp}-agent.wav", heard_frames)
             call.timing = result["evidence"]
             call.outcome = "complete"
             return

@@ -7,7 +7,9 @@ An EMI helpline answers questions about 40 synthetic loan customers. A second vo
 **Latest release test (measured 2026-12-21):** in 10 scripted live runs (5 at each of 2.5 s and
 1.5 s `AGENT_MAX_ENDPOINTING_DELAY`), the agent ended the caller's turn before the line finished
 in 10/10, at about the same point (~5.6–6.6 s from line start) in both arms, so maximum delay
-did not decide it; the cause is not yet known (verdict INCONCLUSIVE). The full scorecard is
+did not decide it; the diagnostic log shows the detector was confident and only the 0.30 s
+minimum endpointing delay applied, and the log does not say why (verdict INCONCLUSIVE). The
+full scorecard is
 still pending.
 
 [![CI](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml)
@@ -266,11 +268,15 @@ establish when the worker received the final audio frame. The rendered report is
 
 ### Live command we ran (a local worker, not deployed)
 
-Run a local worker, then the scripted caller against it (one worker at a time; rerun with
-`AGENT_MAX_ENDPOINTING_DELAY=1.5` for the other arm):
+Run a local worker with `agent.worker start` (that is the mode the 10 measured runs used, not
+`dev`), then the scripted caller against it (one worker at a time; rerun with
+`AGENT_MAX_ENDPOINTING_DELAY=1.5` for the other arm). Locally the SDK resolves the turn detector
+to **`turn-detector-v1-mini`** (it uses the hosted **`turn-detector-v1`** only when running on
+LiveKit Cloud or in `dev` mode), so the 10 runs used `v1-mini` while the deployed agent uses
+`v1`:
 
 ```bash
-AGENT_MAX_ENDPOINTING_DELAY=2.5 AGENT_LLM_FALLBACK_MODEL="" \
+LIVEKIT_AGENT_NAME=emi-local AGENT_MAX_ENDPOINTING_DELAY=2.5 AGENT_LLM_FALLBACK_MODEL="" \
   uv run python -m agent.worker start
 
 SIM_LLM_MODEL=qwen/qwen3.8-27b LIVEKIT_AGENT_NAME=emi-local \
@@ -278,7 +284,9 @@ SIM_SCRIPTED_TURNS='[{"parts":[["My last four are 1563 and my date of birth is 1
   uv run python -m sim.run --personas next-emi --run-id <run-id> --max-minutes 5
 ```
 
-The local worker publishes the clock-probe echo used for the offset bound.
+The local worker publishes the clock-probe echo used for the offset bound. Set
+`SIM_CAPTURE_AUDIO=1` alongside the call to save the synthetic caller's and the agent's audio as
+WAV under the gitignored `runs/diag/`; capture is off by default and never runs for real testers.
 
 ### Release test result — measured 2026-12-21
 
@@ -298,17 +306,33 @@ Timing was definite in all 10 (clock-map uncertainty 36–39 ms).
 
 **Verdict: INCONCLUSIVE.** The agent ended the caller's turn before the line finished in
 **10/10 runs**, at about the same point (~5.6–6.6 s from line start) at both 2.5 s and 1.5 s.
-So the max end-of-turn delay did not decide it. The cause is not yet known.
+So the max end-of-turn delay did not decide it: the diagnostic log below shows the detector was
+confident and only the 0.30 s minimum endpointing delay applied.
 
-Per-part timing is **not measured**. The saved runs kept only the whole-line send window
+Diagnostic log (one scripted call per mode, under `runs/diag/`): **v1-mini** predicted
+end-of-turn probability 0.86/0.96 against `unlikely_threshold` 0.25; **v1** predicted 0.98/0.99
+against 0.36. In both modes the applied `endpointing_delay` was **0.30 s** (the minimum) and
+`caller_turn_committed` fell inside the scripted pause at **6.2–6.7 s** from line start. The log
+does not record why the detector was confident.
+
+Scripted part and line timestamps are when the simulator handed audio to the sender — up to
+~1 s before playout — not when the caller's last frame reached the worker. The measured gap
+between the parts was ~3.0 s for a 2.0 s scripted pause.
+
+Per-part timing was not recorded in the 10 arm runs. Those runs kept only the whole-line send window
 (`scripted_line_start`/`scripted_line_end`) and the worker's commit, not the boundary between
 the two date-of-birth parts, so the silence between the two parts and the time from the end of
 part 1 to the turn ending cannot be recovered from these 10 runs. The scripted pause between
 the parts was 2000 ms by construction, not timed at runtime.
 
-Limits and scope: free plan; 12 live calls this session (2 validation + 10 arms). Judge /
-task-success, response latency, and audio clips are **not measured** (no clips were retained).
-The offline fixture figures above remain simulated.
+Limits and scope: free plan; 18 live calls with a worker session so far — 17 scripted
+(`arm1`–`arm10` = 10 arms; `validate-a1`/`a2`/`a3` = 3 validation; `confirm-fix-1` = 1 reply-fix
+confirmation; `diag-1`,`diag-dev-1` = 2 detector diagnostics; `scripted-live-20261221-131332` =
+1 earlier scripted run) and 1 normal (`normal-1`) — plus 2 attempts that failed before a session
+started (`scripted-live-20261221-130143`, `-131143`). Judge / task-success and response latency
+are **not measured**. The 10 arm runs kept no audio clips; the two diagnostic calls saved caller
+and agent WAVs locally under the gitignored `runs/diag/` (not in the repo). The offline fixture
+figures above remain simulated.
 
 ## Enable CI calls and publish
 

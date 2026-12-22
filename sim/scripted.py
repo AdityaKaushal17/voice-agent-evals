@@ -189,14 +189,17 @@ async def run_scripted_turn(*, sender, clock, turn, synthesise, trail, sample_ra
     # exactly as long as specified (no synthesis gap counted as silence).
     synthesized = [(await synthesise(text), pause_ms) for text, pause_ms in turn.parts]
     start = clock()
+    trail.append(("scripted_line_start", start))
     for frames, pause_ms in synthesized:
+        trail.append(("scripted_part_start", clock()))
         for frame in frames:
             await sender.capture_frame(frame)
+        trail.append(("scripted_part_end", clock()))
         for frame in silence_frames(pause_ms, sample_rate=sample_rate):
             await sender.capture_frame(frame)
         await sender.wait_for_playout()
     end = clock()
-    record_span(trail, start, end)
+    trail.append(("scripted_line_end", end))
     return start, end
 
 
