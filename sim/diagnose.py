@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 EOT_FIELDS = (
     "probability",
@@ -25,17 +28,22 @@ EOT_FIELDS = (
 
 
 def parse_eot(log_text: str) -> list[dict]:
-    """Return the 'eot prediction' debug records, keeping only the fields we analyse."""
+    """Return the 'eot prediction' debug records, keeping only the fields we analyse.
+
+    Handles both log shapes: pure-JSON lines (worker stdout JSON logger) and plain-text lines
+    with an embedded JSON object (the `dev` logger).
+    """
     predictions = []
     for line in log_text.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
+        line = ANSI.sub("", line)
+        if "eot prediction" not in line:
+            continue
+        match = re.search(r"\{.*\}", line)
+        if match is None:
             continue
         try:
-            record = json.loads(line)
+            record = json.loads(match.group(0))
         except ValueError:
-            continue
-        if record.get("message") != "eot prediction":
             continue
         item = {field: record.get(field) for field in EOT_FIELDS}
         # The model/provider are logged under dotted trace keys, not plain names.

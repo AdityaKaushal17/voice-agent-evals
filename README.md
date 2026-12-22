@@ -304,7 +304,17 @@ Timing was definite in all 10 (clock-map uncertainty 36–39 ms).
 **10/10 runs**, at about the same point (~5.6–6.6 s from line start) at both 2.5 s and 1.5 s.
 So the max end-of-turn delay did not decide it. The cause is not yet known.
 
-Per-part timing is **not measured**. The saved runs kept only the whole-line send window
+Diagnostic log (one scripted call per mode, under `runs/diag/`): **v1-mini** predicted
+end-of-turn probability 0.86/0.96 against `unlikely_threshold` 0.25; **v1** predicted 0.98/0.99
+against 0.36. In both modes the applied `endpointing_delay` was **0.30 s** (the minimum) and
+`caller_turn_committed` fell inside the scripted pause at **6.2–6.7 s** from line start. The log
+does not record why the detector was confident.
+
+Scripted part and line timestamps are when the simulator handed audio to the sender — up to
+~1 s before playout — not when the caller's last frame reached the worker. The measured gap
+between the parts was ~3.0 s for a 2.0 s scripted pause.
+
+Per-part timing was not recorded in the 10 arm runs. Those runs kept only the whole-line send window The saved runs kept only the whole-line send window
 (`scripted_line_start`/`scripted_line_end`) and the worker's commit, not the boundary between
 the two date-of-birth parts, so the silence between the two parts and the time from the end of
 part 1 to the turn ending cannot be recovered from these 10 runs. The scripted pause between
