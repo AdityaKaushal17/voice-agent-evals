@@ -282,7 +282,9 @@ SIM_SCRIPTED_TURNS='[{"parts":[["My last four are 1563 and my date of birth is 1
   uv run python -m sim.run --personas next-emi --run-id <run-id> --max-minutes 5
 ```
 
-The local worker publishes the clock-probe echo used for the offset bound.
+The local worker publishes the clock-probe echo used for the offset bound. Set
+`SIM_CAPTURE_AUDIO=1` alongside the call to save the synthetic caller's and the agent's audio as
+WAV under the gitignored `runs/diag/`; capture is off by default and never runs for real testers.
 
 ### Release test result — measured 2026-12-21
 
@@ -302,7 +304,8 @@ Timing was definite in all 10 (clock-map uncertainty 36–39 ms).
 
 **Verdict: INCONCLUSIVE.** The agent ended the caller's turn before the line finished in
 **10/10 runs**, at about the same point (~5.6–6.6 s from line start) at both 2.5 s and 1.5 s.
-So the max end-of-turn delay did not decide it. The cause is not yet known.
+So the max end-of-turn delay did not decide it: the diagnostic log below shows the detector was
+confident and only the 0.30 s minimum endpointing delay applied.
 
 Diagnostic log (one scripted call per mode, under `runs/diag/`): **v1-mini** predicted
 end-of-turn probability 0.86/0.96 against `unlikely_threshold` 0.25; **v1** predicted 0.98/0.99
@@ -314,13 +317,15 @@ Scripted part and line timestamps are when the simulator handed audio to the sen
 ~1 s before playout — not when the caller's last frame reached the worker. The measured gap
 between the parts was ~3.0 s for a 2.0 s scripted pause.
 
-Per-part timing was not recorded in the 10 arm runs. Those runs kept only the whole-line send window The saved runs kept only the whole-line send window
+Per-part timing was not recorded in the 10 arm runs. Those runs kept only the whole-line send window
 (`scripted_line_start`/`scripted_line_end`) and the worker's commit, not the boundary between
 the two date-of-birth parts, so the silence between the two parts and the time from the end of
 part 1 to the turn ending cannot be recovered from these 10 runs. The scripted pause between
 the parts was 2000 ms by construction, not timed at runtime.
 
-Limits and scope: free plan; 12 live calls this session (2 validation + 10 arms). Judge /
+Limits and scope: free plan; 18 live calls with a worker session so far (17 scripted — 10 arms,
+3 validation, 1 reply-fix confirmation, 2 detector diagnostics — and 1 normal; 2 earlier
+attempts failed before a session started). Judge /
 task-success, response latency, and audio clips are **not measured** (no clips were retained).
 The offline fixture figures above remain simulated.
 
