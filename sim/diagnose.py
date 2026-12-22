@@ -37,7 +37,11 @@ def parse_eot(log_text: str) -> list[dict]:
             continue
         if record.get("message") != "eot prediction":
             continue
-        predictions.append({field: record.get(field) for field in EOT_FIELDS})
+        item = {field: record.get(field) for field in EOT_FIELDS}
+        # The model/provider are logged under dotted trace keys, not plain names.
+        item["eou_model"] = record.get("lk.eou.model") or item["eou_model"]
+        item["eou_provider"] = record.get("lk.eou.provider") or item["eou_provider"]
+        predictions.append(item)
     return predictions
 
 
