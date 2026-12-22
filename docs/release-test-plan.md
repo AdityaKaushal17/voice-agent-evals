@@ -27,3 +27,36 @@ Let `E2.5` = number of the five 2.5 s runs that end the turn early, `E1.5` = the
 - **INCONCLUSIVE** otherwise.
 
 If too many lines are inconclusive to decide, the outcome is INCONCLUSIVE.
+
+## Identity-window min-delay (Option A) — pass rule (written before any run)
+
+`AGENT_IDENTITY_MIN_DELAY` sets the endpointing minimum used while the caller is giving identity
+details; `0` turns the window off. Both arms run the same code and the shipped defaults (min
+0.3 s, max 1.5 s); they differ only by this setting. When the window is on, the raised delay
+applies to **every turn before verification succeeds**, and the configured values are restored
+when `verify_identity` succeeds (or the call ends).
+
+Start each arm in `dev` mode (the deployed `v1` detector):
+
+```bash
+# current
+LIVEKIT_AGENT_NAME=emi-local AGENT_IDENTITY_MIN_DELAY=0 AGENT_MAX_ENDPOINTING_DELAY=1.5 \
+  AGENT_LLM_FALLBACK_MODEL="" uv run python -m agent.worker dev
+# fixed
+LIVEKIT_AGENT_NAME=emi-local AGENT_IDENTITY_MIN_DELAY=2.5 AGENT_MAX_ENDPOINTING_DELAY=1.5 \
+  AGENT_LLM_FALLBACK_MODEL="" uv run python -m agent.worker dev
+```
+
+Run 5 current + 5 fixed scripted calls, interleaved, plus one call with a 3.5 s pause. The 3.5 s
+call is expected to end the turn early; report it as the limit, not part of the rule.
+
+Rule (plain words):
+- The test is valid only if the current arm shows **at least 4 of 5** early turn ends. Otherwise it
+  shows nothing.
+- **PASS:** the fixed arm has **at most 1 of 5** early turn ends, **0 of 5** talk-overs, **and** a
+  `caller_turn_committed` seen after the line end in **every** call. If the scorer says "not
+  early" only because no commit was seen, that is **not** a pass.
+- **FAIL:** 3 or more of 5 early turn ends. Anything else: **INCONCLUSIVE**.
+
+Reported, not gated: seconds from line end to commit in the fixed arm, and whether
+`verify_identity` received the full date of birth (read from the eval events).

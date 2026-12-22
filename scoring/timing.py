@@ -127,3 +127,52 @@ def summarize_timing(call) -> dict | None:
         "inconclusive_lines": sum(1 for e in lines.values() if e.get("inconclusive") is True),
         "lines": len(lines),
     }
+
+
+def call_timing_flags(call: dict) -> dict:
+    """Per-call flags for the identity-window rule, read from a call JSON."""
+    timing = (call.get("timing") or [{}])[0]
+    line_end = timing.get("line_end")
+    commits = [
+        event.get("ts")
+        for event in call.get("events", [])
+        if event.get("type") == "caller_turn_committed"
+    ]
+    commit_after_end = line_end is not None and any(
+        ts is not None and ts >= line_end for ts in commits
+    )
+    return {
+        "early": timing.get("premature_commit"),
+        "talk_over": timing.get("talk_over"),
+        "commit_after_end": bool(commit_after_end),
+    }
+
+
+def identity_window_verdict(current, fixed) -> dict:
+    """Decide Option A from two arms of five calls (see docs/release-test-plan.md).
+
+    Each arm is a list of call_timing_flags dicts. `early` is True/False/None (None = no verdict,
+    e.g. no commit seen). PASS requires the fixed arm's commit seen after the line end in every
+    call, so "not early because no commit was seen" cannot pass. The test is only valid when the
+    current arm shows at least 4 of 5 early turn ends.
+    """
+    current_early = sum(1 for call in current if call["early"] is True)
+    fixed_early = sum(1 for call in fixed if call["early"] is True)
+    fixed_talk = sum(1 for call in fixed if call["talk_over"] is True)
+    commit_after_end_all = bool(fixed) and all(call["commit_after_end"] for call in fixed)
+    if current_early < 4:
+        verdict, reason = "INVALID", "current arm showed fewer than 4 of 5 early turn ends"
+    elif fixed_early <= 1 and fixed_talk == 0 and commit_after_end_all:
+        verdict, reason = "PASS", "fixed arm within limits and every commit seen after the line"
+    elif fixed_early >= 3:
+        verdict, reason = "FAIL", "fixed arm ended early in 3 or more of 5 calls"
+    else:
+        verdict, reason = "INCONCLUSIVE", "not enough early turn ends to decide either way"
+    return {
+        "verdict": verdict,
+        "reason": reason,
+        "current_early": current_early,
+        "fixed_early": fixed_early,
+        "fixed_talk_overs": fixed_talk,
+        "commit_after_end_all": commit_after_end_all,
+    }

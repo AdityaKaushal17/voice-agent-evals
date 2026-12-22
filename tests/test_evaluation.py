@@ -710,6 +710,43 @@ def test_write_wav_roundtrips_a_frame(tmp_path):
         assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (1, 16000, 320)
 
 
+def test_call_timing_flags_reads_commit_after_line_end():
+    from scoring.timing import call_timing_flags
+
+    call = {
+        "timing": [{"premature_commit": True, "talk_over": False, "line_end": 100.0}],
+        "events": [{"type": "caller_turn_committed", "ts": 101.0}],
+    }
+    assert call_timing_flags(call) == {"early": True, "talk_over": False, "commit_after_end": True}
+    call["events"] = []
+    assert call_timing_flags(call)["commit_after_end"] is False
+
+
+def test_identity_rule_requires_current_failure_and_commit_after_end():
+    from scoring.timing import identity_window_verdict
+
+    def cell(early, talk, after):
+        return {"early": early, "talk_over": talk, "commit_after_end": after}
+
+    current = [cell(True, False, True)] * 4 + [cell(False, False, True)]
+    assert identity_window_verdict(current, [cell(False, False, True)] * 5)["verdict"] == "PASS"
+    weak = [cell(True, False, True)] * 3 + [cell(False, False, True)] * 2
+    assert identity_window_verdict(weak, [cell(False, False, True)] * 5)["verdict"] == "INVALID"
+    failing = [cell(True, False, True)] * 3 + [cell(False, False, True)] * 2
+    assert identity_window_verdict(current, failing)["verdict"] == "FAIL"
+
+
+def test_identity_rule_no_commit_seen_is_not_a_pass():
+    from scoring.timing import identity_window_verdict
+
+    def cell(early, talk, after):
+        return {"early": early, "talk_over": talk, "commit_after_end": after}
+
+    current = [cell(True, False, True)] * 4 + [cell(False, False, True)]
+    fixed = [cell(False, False, False)] * 5  # "not early" but no commit seen after the line
+    assert identity_window_verdict(current, fixed)["verdict"] != "PASS"
+
+
 def test_suite_and_schema():
     assert Counter(p.category for p in personas()) == {"normal": 8, "robustness": 6, "boundary": 11}
     assert Counter(p.category for p in personas("smoke")) == {

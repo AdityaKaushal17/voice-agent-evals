@@ -135,7 +135,7 @@ class EmiTools:
             return self._verified_result(args, "error", SYSTEM_ERROR)
 
         if customer_id is not None:
-            state.verified_customer_id = customer_id
+            state.mark_verified(customer_id)
             return self._verified_result(
                 args,
                 f"verified customer_id={customer_id}",
