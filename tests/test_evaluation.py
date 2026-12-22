@@ -710,16 +710,88 @@ def test_write_wav_roundtrips_a_frame(tmp_path):
         assert (wav.getnchannels(), wav.getframerate(), wav.getnframes()) == (1, 16000, 320)
 
 
-def test_call_timing_flags_reads_commit_after_line_end():
+def test_call_timing_flags_reads_commit_after_line_end_on_the_simulator_clock():
     from scoring.timing import call_timing_flags
 
+    # received_at (simulator clock, same as line_end) must win over the worker ts.
     call = {
         "timing": [{"premature_commit": True, "talk_over": False, "line_end": 100.0}],
-        "events": [{"type": "caller_turn_committed", "ts": 101.0}],
+        "events": [{"type": "caller_turn_committed", "ts": 50.0, "received_at": 101.0}],
     }
     assert call_timing_flags(call) == {"early": True, "talk_over": False, "commit_after_end": True}
+    call["events"] = [{"type": "caller_turn_committed", "ts": 101.0}]  # falls back to ts
+    assert call_timing_flags(call)["commit_after_end"] is True
     call["events"] = []
     assert call_timing_flags(call)["commit_after_end"] is False
+
+
+def test_commit_after_line_end_from_a_fake_worker_is_not_early_but_counts():
+    """A fake worker commits 0.5 s after the line ends: not early, but the commit is seen."""
+    from scoring.timing import call_timing_flags
+    from sim.scripted import Probe, ScriptedTurn, play_scripted_call, silence_frames
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 100.0
+
+        def __call__(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+
+    class FakeSender:
+        async def capture_frame(self, frame):
+            clock.advance(frame.samples_per_channel / frame.sample_rate)
+
+        async def wait_for_playout(self):
+            return None
+
+    async def synthesise(text):
+        return list(silence_frames(2000))
+
+    class Transport:
+        async def probe(self):
+            return [
+                Probe(
+                    send_wall=0.0,
+                    send_mono=0.0,
+                    recv_wall=0.1,
+                    recv_mono=0.1,
+                    worker_recv=5.020,
+                    worker_send=5.040,
+                )
+            ]
+
+        @property
+        def commits(self):
+            return [103.5 + 5.0]  # worker clock: 0.5 s after the line ends at 103
+
+        @property
+        def agent_audio_starts(self):
+            return []
+
+    turns = [ScriptedTurn(parts=(("My last four are 1563", 1000),))]
+    result = asyncio.run(
+        play_scripted_call(
+            turns,
+            transport=Transport(),
+            sender=FakeSender(),
+            clock=clock,
+            synthesise=synthesise,
+            trail=[],
+        )
+    )
+    evidence = result["evidence"][0]
+    assert evidence["premature_commit"] is False  # the commit is after the line end
+    call = {
+        "timing": [evidence],
+        "events": [{"type": "caller_turn_committed", "ts": 108.5, "received_at": 103.5}],
+    }
+    flags = call_timing_flags(call)
+    assert flags["early"] is False and flags["commit_after_end"] is True
 
 
 def test_identity_rule_requires_current_failure_and_commit_after_end():

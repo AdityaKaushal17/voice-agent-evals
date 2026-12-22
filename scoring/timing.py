@@ -130,11 +130,15 @@ def summarize_timing(call) -> dict | None:
 
 
 def call_timing_flags(call: dict) -> dict:
-    """Per-call flags for the identity-window rule, read from a call JSON."""
+    """Per-call flags for the identity-window rule, read from a call JSON.
+
+    Commit times use `received_at` (the simulator clock, the clock the sender-side `line_end`
+    is on), falling back to the worker `ts` only when it is absent.
+    """
     timing = (call.get("timing") or [{}])[0]
     line_end = timing.get("line_end")
     commits = [
-        event.get("ts")
+        event.get("received_at") if event.get("received_at") is not None else event.get("ts")
         for event in call.get("events", [])
         if event.get("type") == "caller_turn_committed"
     ]

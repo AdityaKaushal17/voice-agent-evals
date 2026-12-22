@@ -60,3 +60,10 @@ Rule (plain words):
 
 Reported, not gated: seconds from line end to commit in the fixed arm, and whether
 `verify_identity` received the full date of birth (read from the eval events).
+
+### Default after a PASS
+
+If the fixed arm passes, set the shipped default `identity_min_delay` to the fixed value (e.g.
+2.5 s) in `Settings` so the identity window is on by default, keep `AGENT_IDENTITY_MIN_DELAY=0`
+as the opt-out, update `.env.example`, and document the ~2.2 s slower identity-window reply. If
+the result is INCONCLUSIVE or FAIL, keep the default at 0.
