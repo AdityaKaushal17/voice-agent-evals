@@ -1,0 +1,58 @@
+# Scripted turn-cut cases. One file holds the exact script text, the pause lengths and the
+# per-case delay ceiling, so the plan (docs/release-test-plan.md) and the run read the same data.
+#
+# A case is one call. Each turn is a list of [text, pause_ms] parts; the whole turn, pause
+# included, is one caller line and is judged as one span.
+#
+# ceiling_s: the most seconds allowed between the line end and the worker's commit. Set before
+#   any run. null means reported only, not gated.
+# gated: false means the case is reported and never fails the gate (the known 3.5 s limit).
+
+cases:
+  - id: dob_pause_2s
+    # Date of birth split by a 2 s pause, before verification (identity window on).
+    turns:
+      - parts:
+          - ["My date of birth is 13 November", 2000]
+          - ["1955", 0]
+    ceiling_s: 4.0
+    gated: true
+
+  - id: loan_last_four_pause
+    # Loan last four split by a 2 s pause, before verification (identity window on).
+    turns:
+      - parts:
+          - ["My last four digits are", 2000]
+          - ["1563", 0]
+    ceiling_s: 4.0
+    gated: true
+
+  - id: self_correction
+    # A mid-sentence self-correction: the caller restarts the year after a 2 s pause.
+    turns:
+      - parts:
+          - ["My date of birth is 13 November", 2000]
+          - ["1956, sorry, 1955", 0]
+    ceiling_s: 4.0
+    gated: true
+
+  - id: post_verify_short_answer
+    # Identity given first (so verify_identity succeeds), then a short answer. The endpointing
+    # delays are restored after verification, so this line must commit inside 2.0 s - just under
+    # the 2.5 s identity-window minimum, which is what proves the restore happened.
+    turns:
+      - parts:
+          - ["My last four are 1563 and my date of birth is 13 November 1955", 0]
+      - parts:
+          - ["Yes, that is correct", 0]
+    ceiling_s: 2.0
+    gated: true
+
+  - id: pause_3_5s
+    # The known limit: a longer pause (3.5 s) than the window allows for. Reported, not gated.
+    turns:
+      - parts:
+          - ["My date of birth is 13 November", 3500]
+          - ["1955", 0]
+    ceiling_s: null
+    gated: false
