@@ -247,3 +247,54 @@ def test_stdout_sink_prints_one_json_line(capsys):
     topic, payload = line.split(" ", 1)
     assert topic == "eval.events"
     assert json.loads(payload)["result_summary"] == "₹1,23,456.78"
+
+
+def test_identity_endpointing_raises_min_and_max_together():
+    from agent.endpointing import identity_endpointing, restore_endpointing
+
+    s = worker.Settings.from_env(DB | {"AGENT_IDENTITY_MIN_DELAY": "2.5"})
+    up = identity_endpointing(s)
+    assert up == {"min_delay": 2.5, "max_delay": 2.5}
+    assert up["max_delay"] >= up["min_delay"]
+    down = restore_endpointing(s)
+    assert down == {"min_delay": s.min_endpointing_delay, "max_delay": s.max_endpointing_delay}
+
+
+def test_identity_window_arms_then_restores_on_verified():
+    from agent.endpointing import arm_identity_window
+
+    class FakeSession:
+        def __init__(self):
+            self.calls = []
+
+        def update_options(self, *, endpointing_opts):
+            self.calls.append(endpointing_opts)
+
+    s = worker.Settings.from_env(DB | {"AGENT_IDENTITY_MIN_DELAY": "2.5"})
+    session, state = FakeSession(), SessionState()
+    arm_identity_window(session, state, s)
+    assert session.calls == [{"min_delay": 2.5, "max_delay": 2.5}]  # raised before identity
+    state.mark_verified(7)
+    assert state.verified is True
+    assert session.calls[-1] == {
+        "min_delay": s.min_endpointing_delay,
+        "max_delay": s.max_endpointing_delay,
+    }  # restored once identity passes
+    assert len(session.calls) == 2
+
+
+def test_identity_window_off_at_zero_leaves_endpointing_unchanged():
+    from agent.endpointing import arm_identity_window
+
+    class FakeSession:
+        def __init__(self):
+            self.calls = []
+
+        def update_options(self, *, endpointing_opts):
+            self.calls.append(endpointing_opts)
+
+    s = worker.Settings.from_env(DB)  # AGENT_IDENTITY_MIN_DELAY unset -> 0 (window off)
+    session, state = FakeSession(), SessionState()
+    arm_identity_window(session, state, s)
+    assert session.calls == []  # nothing raised; shipped defaults apply
+    assert state.on_verified is None

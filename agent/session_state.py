@@ -50,6 +50,8 @@ class SessionState:
     verified_customer_id: int | None = None
     failed_attempts: int = 0
     callback_id: int | None = None  # set once a callback is logged, so it's logged only once
+    # Runs once identity passes (e.g. to restore the raised identity-window delays).
+    on_verified: Callable[[], None] | None = field(default=None, repr=False)
     # What the caller said on this call (the worker's transcript of each turn). verify_identity
     # accepts only details found here. Holds credentials: never emitted or logged.
     caller_turns: list[str] = field(default_factory=list, repr=False)
@@ -60,6 +62,12 @@ class SessionState:
     @property
     def verified(self) -> bool:
         return self.verified_customer_id is not None
+
+    def mark_verified(self, customer_id: int) -> None:
+        """Record a successful identity check and run the verification hook (restore delays)."""
+        self.verified_customer_id = customer_id
+        if self.on_verified is not None:
+            self.on_verified()
 
     @property
     def locked_out(self) -> bool:

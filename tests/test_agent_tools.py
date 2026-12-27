@@ -321,3 +321,10 @@ def test_llm_tools_call_through_to_the_gate(tools, repo):
     get_next_emi = next(t for t in build_function_tools(tools) if t.info.name == "get_next_emi")
     assert run(get_next_emi()) == NOT_VERIFIED
     assert repo.calls == []
+
+
+def test_successful_verification_runs_the_on_verified_hook(tools):
+    calls = []
+    tools.state.on_verified = lambda: calls.append("restored")
+    assert verify(tools, 1).startswith("VERIFIED")
+    assert tools.state.verified and calls == ["restored"]

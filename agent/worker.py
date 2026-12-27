@@ -40,6 +40,7 @@ from livekit.agents import (
 from livekit.plugins import groq
 
 from agent.db import EmiRepository
+from agent.endpointing import arm_identity_window
 from agent.normalize import speak_amounts
 from agent.prompt import GREETING, SYSTEM_PROMPT
 from agent.session_state import (
@@ -81,6 +82,8 @@ class Settings:
     min_endpointing_delay: float = 0.3
     # Ceiling when it thinks they are mid-sentence. LiveKit's default here is 2.5.
     max_endpointing_delay: float = 1.5
+    # Endpointing minimum while the caller gives identity details; 0 turns the window off.
+    identity_min_delay: float = 0.0
     # Silence before VAD calls end of speech.
     vad_min_silence: float = 0.25
     # None keeps the detector's calibrated per-language default.
@@ -109,6 +112,9 @@ class Settings:
                 f"AGENT_MAX_ENDPOINTING_DELAY ({max_delay}) is below "
                 f"AGENT_MIN_ENDPOINTING_DELAY ({min_delay})"
             )
+        identity_min_delay = _env_float(
+            env, "AGENT_IDENTITY_MIN_DELAY", cls.identity_min_delay, low=0.0, high=10.0
+        )
         threshold = _env_float(env, "AGENT_EOT_UNLIKELY_THRESHOLD", None, low=0.0, high=1.0)
         return cls(
             database_url=url,
@@ -121,6 +127,7 @@ class Settings:
             tts_voice=env.get("AGENT_TTS_VOICE") or default_voice,
             min_endpointing_delay=min_delay,
             max_endpointing_delay=max_delay,
+            identity_min_delay=identity_min_delay,
             vad_min_silence=_env_float(
                 env, "AGENT_VAD_MIN_SILENCE", cls.vad_min_silence, low=0.05, high=2.0
             ),
@@ -378,6 +385,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
     agent = EmiAgent(build_function_tools(EmiTools(repo, state)))
     await session.start(agent=agent, room=ctx.room)
+    # While the caller gives identity details, raise the endpointing delays so a mid-date pause
+    # does not end their turn; arm_identity_window restores them when verify_identity succeeds.
+    arm_identity_window(session, state, settings)
     state.emit(SESSION_START, agent_name(), args_redacted=settings.models())
 
 
