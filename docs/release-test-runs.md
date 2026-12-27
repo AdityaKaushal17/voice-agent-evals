@@ -56,6 +56,10 @@ Worker in `dev` mode (hosted turn-detector-v1), `LIVEKIT_AGENT_NAME=emi-local`,
 | `ab-cur-5` | 0 | **yes** | no | 1.166 | `<unparsed>` |
 | `ab-fix-5` | 2.5 | no | no | 2.812 | `<date>` |
 
+In the **current** arm the "seconds line end -> commit" value is the *later* commit, the one
+that arrives after the early cut — every current call cut the turn early, so a commit after the
+line end is not the turn's own commit. It is not a measure of how long that turn waited.
+
 Verdict: **PASS** (`current_early` 5, `fixed_early` 0, `fixed_talk_overs` 0,
 `commit_after_end_all` true). The test was valid: the current arm showed 5 of 5 early turn ends.
 In the fixed arm every commit landed 2.72–2.87 s after the line end, consistent with the 2.5 s
@@ -95,7 +99,7 @@ cloud turn detector failed (eot prediction timed out); falling back to local min
 
 That line comes from the final (`pause_3_5s`) call; the runner did not save per-call worker logs
 for `turncut-1`, so whether it also happened on `self_correction` is **unknown**. The runner now
-saves a worker log next to each call (`runs/<run-id>-<case>/worker.log`).
+saves a worker log next to each call (`runs/<run-id>-<case>.worker.log`).
 
 **`pause_3_5s` has no commit after the line end**: the saved call JSON has no
 `caller_turn_committed` event at all (its events are `session_start` and one `agent_turn`), so
@@ -104,5 +108,7 @@ The console from that run (console only, not saved) showed `last_speaking_time` 
 after the line end, then `participant_disconnected`; `last_speaking_time` is when speech was
 last heard, not a commit time, so it is not used as one.
 
-**Default unchanged.** With a FAIL, `identity_min_delay` stays at `0` in `Settings`; no ceiling
-was changed.
+**Default unchanged — our decision.** `identity_min_delay` stays at `0` in `Settings`; no
+ceiling was changed. `docs/release-test-plan.md` has no rule for a turn-cut gate FAIL, so this
+is a choice, not an outcome of written rule: the identity-window rule passed, the gate failed,
+and keeping the default off is the conservative call until the cause is known.
