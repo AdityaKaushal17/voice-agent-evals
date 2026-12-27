@@ -28,9 +28,26 @@ DOCS_JSON = Path("docs/turncut-results.json")
 DOCS_TABLE = Path("docs/turncut-results.md")
 
 
-def start_worker(env: dict) -> subprocess.Popen:
-    """The worker in dev mode: hosted turn-detector-v1, the detector the deployed agent uses."""
-    return subprocess.Popen([sys.executable, "-m", "agent.worker", "dev"], env=env)
+def start_worker(env: dict, log_path: Path) -> subprocess.Popen:
+    """The worker in dev mode: hosted turn-detector-v1, the detector the deployed agent uses.
+
+    Its log is saved alongside the call it serves, so a missing event or a detector fallback can
+    be read back from the files later instead of from a terminal that is gone.
+    """
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("w") as log:
+        return subprocess.Popen(
+            [sys.executable, "-m", "agent.worker", "dev"], env=env, stdout=log, stderr=log
+        )
+
+
+def worker_log_path(run_id: str, runs: Path = Path("runs")) -> Path:
+    """Where a case's worker log goes: beside the run directory, never inside it.
+
+    sim.run creates runs/<run-id>/ with exist_ok=False, so anything that pre-creates that
+    directory makes the call fail with FileExistsError.
+    """
+    return runs / f"{run_id}.worker.log"
 
 
 def run_case(case: dict, run_id: str, env: dict) -> Path:
@@ -90,24 +107,25 @@ def main() -> None:
         "AGENT_LLM_FALLBACK_MODEL": "",
     }
     plan = cases()
-    worker = start_worker(env)
-    time.sleep(8)  # let the worker join before the first call
     records = []
     failed: list[str] = []
-    try:
-        for case in plan:
-            run_id = f"{args.run_id}-{case['id']}"
-            try:
-                run_dir = run_case(case, run_id, env)
-                call = read_call(run_dir)
-            except Exception as error:  # keep going: one bad call must not lose the rest
-                failed.append(f"{case['id']}: call failed ({type(error).__name__})")
-                continue
-            for index, record in enumerate(line_records(call)):
-                records.append({"case": case["id"], "line": index, **record})
-    finally:
-        worker.terminate()
-        worker.wait(timeout=30)
+    for case in plan:
+        run_id = f"{args.run_id}-{case['id']}"
+        # The log must NOT live inside runs/<run-id>/: that is the directory sim.run creates with
+        # exist_ok=False, so pre-creating it makes the call fail with FileExistsError.
+        worker = start_worker(env, worker_log_path(run_id))
+        try:
+            time.sleep(8)  # let the worker join before the call
+            run_dir = run_case(case, run_id, env)
+            call = read_call(run_dir)
+        except Exception as error:  # keep going: one bad call must not lose the rest
+            failed.append(f"{case['id']}: call failed ({type(error).__name__})")
+            continue
+        finally:
+            worker.terminate()
+            worker.wait(timeout=30)
+        for index, record in enumerate(line_records(call)):
+            records.append({"case": case["id"], "line": index, **record})
 
     result = verdict(records, plan)
     if failed:

@@ -1,4 +1,5 @@
 from scoring.turncut import cases, line_records, turns_for, verdict
+from sim.turncut import worker_log_path
 
 
 def plan():
@@ -188,6 +189,19 @@ def test_cases_file_holds_the_approved_ceilings():
     assert post[1]["ceiling_s"] == 2.0  # after the restore
     assert by_id["pause_3_5s"].get("gated") is False
     assert by_id["pause_3_5s"]["turns"][0]["ceiling_s"] is None
+
+
+def test_worker_log_does_not_precreate_the_run_directory(tmp_path):
+    """sim.run creates runs/<run-id>/ with exist_ok=False, so the worker log must not do it."""
+    run_id = "turncut-1-dob_pause_2s"
+    path = worker_log_path(run_id, tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("worker log")
+    # The call must still be able to create its own run directory after the log exists.
+    (tmp_path / run_id).mkdir(exist_ok=False)
+    assert path.exists()
+    assert path.parent == tmp_path
+    assert not path.is_relative_to(tmp_path / run_id)
 
 
 def test_turns_for_matches_the_sim_scripted_shape():
