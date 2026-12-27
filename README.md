@@ -4,13 +4,28 @@ An EMI helpline answers questions about 40 synthetic loan customers. A second vo
 
 **Release status:** the worker, evaluator, reporting pipeline and browser pilot are implemented. The agent is deployed to LiveKit Cloud (us-east, agent name `emi-agent`) as of 2026-12-05. That build is from commit `30889f6`, before the browser-pilot worker changes; redeploy to pick them up. Phone number: not attached. LiveKit's number costs $1/month + $0.01/min on this account, which breaks the $0 rule. Test via the [LiveKit Agents Playground](https://agents-playground.livekit.io) or the Day 5 browser call link. The measured scorecard and external tester calls still need live verification.
 
-**Latest release test (measured 2026-12-21):** in 10 scripted live runs (5 at each of 2.5 s and
-1.5 s `AGENT_MAX_ENDPOINTING_DELAY`), the agent ended the caller's turn before the line finished
-in 10/10, at about the same point (~5.6–6.6 s from line start) in both arms, so maximum delay
-did not decide it; the diagnostic log shows the detector was confident and only the 0.30 s
-minimum endpointing delay applied, and the log does not say why (verdict INCONCLUSIVE). The
-full scorecard is
-still pending.
+## Case study: the agent was cutting callers off
+
+**Problem.** In 10 of 10 scripted calls, the agent ended the caller's turn during a pause
+in the middle of a date of birth. Changing the maximum endpointing delay (2.5 s vs 1.5 s)
+made no difference.
+
+**Cause.** The turn detector was confident the caller had finished, so only the 0.30 s
+minimum delay applied.
+
+**Change.** Raise the minimum to 2.5 s while collecting identity details, and restore it
+after verification.
+
+**Result (2026-12-27, pass rules written before the runs).**
+- A/B test, 5 calls per arm: early cuts fell from 5/5 to 0/5, with no talk-overs.
+- Stricter 5-case gate: **failed**. The self-correction case took 4.31 s (limit 4.0 s).
+- A 3.5 s pause is still cut off.
+
+**Decision.** The change stays off by default until the slow case is understood.
+
+**Limits.** Synthetic caller, small sample, and replies are slower while the longer delay is on.
+
+Details: [release test runs](docs/release-test-runs.md)
 
 [![CI](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdityaKaushal17/voice-agent-evals/actions/workflows/ci.yml)
 
