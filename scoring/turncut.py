@@ -99,13 +99,22 @@ def verdict(records: list[dict], plan: list[dict]) -> dict:
             failures.append(f"{name}: no definite verdict on a talk-over")
         if not record["commit_after_end"]:
             failures.append(f"{name}: no commit seen after the line end")
+        ceiling = line_ceiling(case, record.get("line", 0))
         if record["delay_s"] is None:
             failures.append(f"{name}: delay not measured")
-        elif case.get("ceiling_s") is not None and record["delay_s"] > case["ceiling_s"]:
-            failures.append(
-                f"{name}: delay {record['delay_s']}s above ceiling {case['ceiling_s']}s"
-            )
+        elif ceiling is not None and record["delay_s"] > ceiling:
+            failures.append(f"{name}: delay {record['delay_s']}s above ceiling {ceiling}s")
     return {"verdict": "FAIL" if failures else "PASS", "failures": failures}
+
+
+def line_ceiling(case: dict, line: int) -> float | None:
+    """The ceiling for one line of a case; None means reported only.
+
+    Ceilings are per line: in a two-line case the first line can run before verification (4.0 s)
+    while a later line runs after the restore (2.0 s).
+    """
+    turns = case.get("turns") or []
+    return turns[line].get("ceiling_s") if line < len(turns) else None
 
 
 def table(records: list[dict], plan: list[dict]) -> str:
@@ -118,7 +127,7 @@ def table(records: list[dict], plan: list[dict]) -> str:
     ]
     for record in records:
         case = by_id.get(record["case"], {})
-        ceiling = case.get("ceiling_s")
+        ceiling = line_ceiling(case, record.get("line", 0))
         mark = "reported" if not case.get("gated", True) else ("-" if ceiling is None else ceiling)
         lines.append(
             f"| {record['case']} | {_flag(record['early'])} | {_flag(record['talk_over'])} | "

@@ -72,7 +72,7 @@ the result is INCONCLUSIVE or FAIL, keep the default at 0.
 
 The A/B rule above compares two settings and cannot catch a fault both arms share. This gate is
 absolute: it fails on any early cut, any talk-over, any line without a definite verdict, any
-planned call missing, any missing value, or a delay above the ceiling set here per case.
+planned call missing, any missing value, or a delay above the ceiling set here **per line**.
 
 The cases, their exact script text, their pause lengths and their ceilings live in one data file,
 `scoring/turncut_cases.yaml`. The table below is that file, so the plan and the run read the same
@@ -84,20 +84,24 @@ agent uses), with `AGENT_IDENTITY_MIN_DELAY=2.5`.
 | `dob_pause_2s` | "My date of birth is 13 November" ... "1955" | 2.0 s | **4.0 s** | yes |
 | `loan_last_four_pause` | "My last four digits are" ... "1563" | 2.0 s | **4.0 s** | yes |
 | `self_correction` | "My date of birth is 13 November" ... "1956, sorry, 1955" | 2.0 s | **4.0 s** | yes |
-| `post_verify_short_answer` | "My last four are 1563 and my date of birth is 13 November 1955", then "Yes, that is correct" | none | **2.0 s** | yes |
+| `post_verify_short_answer` line 1 | "My last four are 1563 and my date of birth is 13 November 1955" | none | **4.0 s** | yes |
+| `post_verify_short_answer` line 2 | "Yes, that is correct" | none | **2.0 s** | yes |
 | `pause_3_5s` | "My date of birth is 13 November" ... "1955" | 3.5 s | reported only | **no** |
 
 **Why these ceilings.** With the identity window on, `identity_endpointing()` sets the endpointing
 minimum (and maximum) to 2.5 s, so a commit cannot land before 2.5 s after the line ends
 (`agent/endpointing.py`, `agent/worker.py`). The 4.0 s ceiling leaves 1.5 s of headroom for
-detector confirmation and scheduling. After `verify_identity` succeeds the delays are restored to
-the shipped 0.3 s / 1.5 s, so `post_verify_short_answer` must commit inside 2.0 s — just under
-the 2.5 s window minimum, which is what proves the restore happened. `pause_3_5s` is the known
-limit: a longer pause than the window allows for, reported and not gated.
+detector confirmation and scheduling. In `post_verify_short_answer` line 1 runs *before*
+verification, so its ceiling is 4.0 s; `verify_identity` succeeds during that line, and after it
+succeeds the delays are restored to the shipped 0.3 s / 1.5 s, so line 2 must commit inside
+2.0 s — just under the 2.5 s window minimum, which is what proves the restore happened.
+`pause_3_5s` is the known limit: a longer pause than the window allows for, reported and not
+gated.
 
-**Per line.** Each scripted line is measured on its own: the delay is the seconds from that
-line's end to the first worker commit at or after it, so a later line's commit cannot stand in
-for a missing one. The clock-map uncertainty in the 10 measured runs was 36–39 ms, which does
+**Per line.** Each scripted line is measured on its own and has its own ceiling: the delay is
+the seconds from that line's end to the first worker commit at or after it, so a later line's
+commit cannot stand in for a missing one. In a two-line case this matters: line 1 can run with
+the identity window on (4.0 s) while line 2 runs after the restore (2.0 s). The clock-map uncertainty in the 10 measured runs was 36–39 ms, which does
 not eat into the headroom.
 
 **Run.** One command, live, worker in `dev` mode, five calls (one per case):

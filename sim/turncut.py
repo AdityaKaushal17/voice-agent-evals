@@ -23,6 +23,7 @@ from pathlib import Path
 from scoring.turncut import cases, line_records, table, turns_for, verdict
 
 PERSONA = "next-emi"
+AGENT_NAME = "emi-local"  # the local worker; never the deployed emi-agent
 DOCS_JSON = Path("docs/turncut-results.json")
 DOCS_TABLE = Path("docs/turncut-results.md")
 
@@ -80,8 +81,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Both the worker and the calls must register against the local agent name, even if .env
+    # names the deployed agent: otherwise the scripted caller would talk to a stranger's worker.
     env = {
         **os.environ,
+        "LIVEKIT_AGENT_NAME": AGENT_NAME,
         "AGENT_IDENTITY_MIN_DELAY": args.identity_min_delay,
         "AGENT_LLM_FALLBACK_MODEL": "",
     }
@@ -89,17 +93,25 @@ def main() -> None:
     worker = start_worker(env)
     time.sleep(8)  # let the worker join before the first call
     records = []
+    failed: list[str] = []
     try:
         for case in plan:
             run_id = f"{args.run_id}-{case['id']}"
-            run_dir = run_case(case, run_id, env)
-            for index, record in enumerate(line_records(read_call(run_dir))):
+            try:
+                run_dir = run_case(case, run_id, env)
+                call = read_call(run_dir)
+            except Exception as error:  # keep going: one bad call must not lose the rest
+                failed.append(f"{case['id']}: call failed ({type(error).__name__})")
+                continue
+            for index, record in enumerate(line_records(call)):
                 records.append({"case": case["id"], "line": index, **record})
     finally:
         worker.terminate()
         worker.wait(timeout=30)
 
     result = verdict(records, plan)
+    if failed:
+        result = {"verdict": "FAIL", "failures": [*failed, *result["failures"]]}
     DOCS_JSON.write_text(
         json.dumps(
             {

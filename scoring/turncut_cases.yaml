@@ -1,11 +1,11 @@
 # Scripted turn-cut cases. One file holds the exact script text, the pause lengths and the
-# per-case delay ceiling, so the plan (docs/release-test-plan.md) and the run read the same data.
+# per-line delay ceiling, so the plan (docs/release-test-plan.md) and the run read the same data.
 #
 # A case is one call. Each turn is a list of [text, pause_ms] parts; the whole turn, pause
 # included, is one caller line and is judged as one span.
 #
-# ceiling_s: the most seconds allowed between the line end and the worker's commit. Set before
-#   any run. null means reported only, not gated.
+# ceiling_s is per line, on each turn: the most seconds allowed between that line's end and the
+#   worker's commit. It is set before any run. null means reported only, not gated.
 # gated: false means the case is reported and never fails the gate (the known 3.5 s limit).
 
 cases:
@@ -15,7 +15,7 @@ cases:
       - parts:
           - ["My date of birth is 13 November", 2000]
           - ["1955", 0]
-    ceiling_s: 4.0
+        ceiling_s: 4.0
     gated: true
 
   - id: loan_last_four_pause
@@ -24,7 +24,7 @@ cases:
       - parts:
           - ["My last four digits are", 2000]
           - ["1563", 0]
-    ceiling_s: 4.0
+        ceiling_s: 4.0
     gated: true
 
   - id: self_correction
@@ -33,19 +33,21 @@ cases:
       - parts:
           - ["My date of birth is 13 November", 2000]
           - ["1956, sorry, 1955", 0]
-    ceiling_s: 4.0
+        ceiling_s: 4.0
     gated: true
 
   - id: post_verify_short_answer
-    # Identity given first (so verify_identity succeeds), then a short answer. The endpointing
-    # delays are restored after verification, so this line must commit inside 2.0 s - just under
-    # the 2.5 s identity-window minimum, which is what proves the restore happened.
+    # Two lines in one call. Line 1 gives the identity, before verification, so the identity
+    # window is on and the ceiling is 4.0 s. verify_identity succeeds during that line, so the
+    # delays are restored; line 2 is the short answer, and its 2.0 s ceiling (just under the
+    # 2.5 s window minimum) is what proves the restore happened.
     turns:
       - parts:
           - ["My last four are 1563 and my date of birth is 13 November 1955", 0]
+        ceiling_s: 4.0
       - parts:
           - ["Yes, that is correct", 0]
-    ceiling_s: 2.0
+        ceiling_s: 2.0
     gated: true
 
   - id: pause_3_5s
@@ -54,5 +56,5 @@ cases:
       - parts:
           - ["My date of birth is 13 November", 3500]
           - ["1955", 0]
-    ceiling_s: null
+        ceiling_s: null
     gated: false
