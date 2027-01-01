@@ -1818,3 +1818,36 @@ def test_run_saves_the_transcript_in_each_call_json(tmp_path, monkeypatch):
         "agent_text",
         "caller_stt",
     ]
+
+
+def test_run_pauses_between_calls_in_one_folder(tmp_path, monkeypatch):
+    """A pause between calls keeps all five smoke personas in the same run folder."""
+    from sim import run as module
+
+    pauses = []
+
+    async def fake_sleep(seconds):
+        pauses.append(seconds)
+
+    async def fake_call(call):
+        call.outcome = "complete"
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(module, "play_call", fake_call)
+    monkeypatch.setattr(module.asyncio, "sleep", fake_sleep)
+    args = Namespace(
+        personas="smoke", concurrency=1, max_minutes=10, run_id="paced", pause_seconds=60
+    )
+    assert asyncio.run(run(args)) == 0
+    assert pauses == [60, 60, 60, 60]  # four gaps between five calls, none after the last
+    calls = [p for p in (tmp_path / "runs/paced").glob("*.json") if p.name != "manifest.json"]
+    assert len(calls) == 5
+
+
+def test_run_rejects_a_negative_pause(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    args = Namespace(
+        personas="smoke", concurrency=1, max_minutes=10, run_id="paced", pause_seconds=-1
+    )
+    with pytest.raises(ValueError, match="non-negative"):
+        asyncio.run(run(args))
