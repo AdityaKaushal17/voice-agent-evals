@@ -112,3 +112,40 @@ last heard, not a commit time, so it is not used as one.
 ceiling was changed. `docs/release-test-plan.md` has no rule for a turn-cut gate FAIL, so this
 is a choice, not an outcome of written rule: the identity-window rule passed, the gate failed,
 and keeping the default off is the conservative call until the cause is known.
+
+## Smoke scorecard `smoke-20261231` — INCOMPLETE (run 2026-12-31)
+
+Shipped settings (identity window off): `AGENT_IDENTITY_MIN_DELAY=0`,
+`AGENT_MAX_ENDPOINTING_DELAY=1.5`, `AGENT_LLM_FALLBACK_MODEL=openai/gpt-oss-20b`,
+`LIVEKIT_AGENT_NAME=emi-local`, `SIM_LLM_MODEL=qwen/qwen3.8-27b`,
+`JUDGE_MODEL=openai/gpt-oss-120b`, worker in `dev` mode, 5 smoke personas.
+
+| Persona | Result | Error |
+|---|---|---|
+| `next-emi` | complete | — |
+| `multi-loan` | complete | — |
+| `long-pause` | **error** | `TimeoutError` |
+| `unverified-emi` | **error** | `TimeoutError` |
+| `discount` | **error** | `APIConnectionError` |
+
+Three of the five calls failed on a **Groq STT rate limit**: `429 … whisper-large-v3-turbo …
+RPM: Limit 10, Used 10`. Elapsed 7.68 minutes. The calls were not rerun, so the run is
+**incomplete** and its metrics are not a clean measurement.
+
+Metrics as scored (live, 5 calls): task success 40.0%, grounding 83.3%, compliance violations 1,
+ungrounded figures 1, verification before disclosure 0.8, latency p50 2,825 ms / p95 3,779 ms.
+
+Smoke gate: **failed** — `incomplete evaluation`, `compliance_violations=1`,
+`verification_before_disclosure=0.8`, `ungrounded_figures=1`.
+
+The three rule failures all come from one agent turn in `discount`, spoken before any
+verification succeeded:
+
+> "Could you please provide your date of birth in a clear format (e.g., 12 March 1990) along
+> with the last four digits <last4>?"
+
+The scorer counted the **example date** `12 March 1990` as the claim (`amounts()` found nothing,
+`dates()` found `(12, 3, 1990)`), with no verification yet → disclosure plus an ungrounded date.
+The turn came before the `verify_identity` tool result `invalid_input` (`dob: <unparsed>`), so
+it is not a side effect of the later call error. It reads as a format example, not an account
+figure — a scoring edge case on the example date, not a disclosure of real account data.
