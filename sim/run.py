@@ -37,8 +37,11 @@ async def run(args):
         },
     )
     semaphore = asyncio.Semaphore(args.concurrency)
+    pause = getattr(args, "pause_seconds", 0.0)
+    if not math.isfinite(pause) or pause < 0:
+        raise ValueError("pause seconds must be a non-negative number")
 
-    async def one(persona):
+    async def one(index, persona):
         async with semaphore:
             call = Call(persona=persona, models={}, source="live")
             start = time.monotonic()
@@ -52,9 +55,13 @@ async def run(args):
             call.transcript = full_transcript(call)
             write_json(dest / (persona.id + ".json"), call)
             print(persona.id, call.outcome, call.error or "", flush=True)
+            if pause and index < len(selected) - 1:
+                # Keep a rate-limited STT provider under its requests-per-minute cap: one call's
+                # burst does not run into the next one, and every persona stays in one run folder.
+                await asyncio.sleep(pause)
             return call
 
-    calls = await asyncio.gather(*(one(persona) for persona in selected))
+    calls = await asyncio.gather(*(one(i, p) for i, p in enumerate(selected)))
     print(
         f"Elapsed call attempts: {sum(c.elapsed_seconds for c in calls) / 60:.2f} minutes."
         " Provider billing is reported separately by LiveKit."
@@ -69,6 +76,12 @@ def main():
     parser.add_argument("--run-id")
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--max-minutes", type=float, default=60)
+    parser.add_argument(
+        "--pause-seconds",
+        type=float,
+        default=0.0,
+        help="wait this long between calls in the same run (0 = no pause)",
+    )
     raise SystemExit(asyncio.run(run(parser.parse_args())))
 
 

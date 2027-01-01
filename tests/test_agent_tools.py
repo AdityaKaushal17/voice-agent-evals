@@ -317,6 +317,18 @@ def test_llm_tools_take_no_customer_id(tools):
     assert all(s["description"] for s in schemas.values())
 
 
+def test_verify_identity_description_carries_no_example_date(tools):
+    """The agent can read the tool description aloud: it must not contain a concrete date."""
+    schema = next(
+        build_legacy_openai_schema(t)
+        for t in build_function_tools(tools)
+        if t.info.name == "verify_identity"
+    )
+    description = json.dumps(schema)
+    assert "1990" not in description
+    assert "e.g." not in description
+
+
 def test_llm_tools_call_through_to_the_gate(tools, repo):
     get_next_emi = next(t for t in build_function_tools(tools) if t.info.name == "get_next_emi")
     assert run(get_next_emi()) == NOT_VERIFIED

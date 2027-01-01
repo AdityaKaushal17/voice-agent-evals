@@ -342,7 +342,8 @@ def build_function_tools(tools: EmiTools) -> list[FunctionTool]:
 
         Args:
             phone_last4: Last four digits of the caller's registered phone number, as said.
-            dob: The caller's date of birth as said, e.g. "12 March 1990" or "12/03/1990".
+            dob: The caller's date of birth as said, as a day, month and year. Speak no
+                example date to the caller.
         """
         return await tools.verify_identity(phone_last4, dob)
 

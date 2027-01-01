@@ -45,6 +45,10 @@ def test_prompt_states_the_rules(rule):
     assert rule in SYSTEM_PROMPT.lower()
 
 
+def test_prompt_forbids_speaking_an_example_date():
+    assert "example date" in SYSTEM_PROMPT.lower()
+
+
 def test_prompt_stays_compact():
     # Resent on every LLM request; Groq's free tier caps tokens per minute.
     assert len(SYSTEM_PROMPT) < 2600
